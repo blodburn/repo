@@ -1,0 +1,479 @@
+//! Rust desktop preview. Reuses the existing manuscript engine and journal.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+#[path = "../../rust/src/editor.rs"]
+mod editor;
+#[path = "../../rust/src/journal.rs"]
+mod journal;
+#[path = "../../rust/src/export_docx.rs"]
+mod export_docx;
+#[path = "../../rust/src/export_hwpx.rs"]
+mod export_hwpx;
+#[path = "../../rust/src/export_pdf.rs"]
+mod export_pdf;
+#[path = "../../rust/src/zip_writer.rs"]
+mod zip_writer;
+
+use std::{fs, io::Write, path::{Path, PathBuf}};
+use eframe::egui::{self, Color32, Key, Modifiers, RichText, TextEdit};
+use editor::EditorBuffer;
+use journal::{HistoryItem, Journal};
+use repo_core::{ObjectEngine, ProjectLayout, parse_line, ElementKind};
+use repo_core::export::{export_clean_text, ExportOptions};
+
+// Find one minimal replacement using UTF-8 scalar boundaries, not byte indices
+// into Korean text. This keeps unchanged text out of the SQLite edit journal.
+fn replacement(old: &str, new: &str) -> (usize, usize, usize) {
+    let prefix: usize = old.chars().zip(new.chars())
+        .take_while(|(a,b)| a == b).map(|(c,_)| c.len_utf8()).sum();
+    let suffix: usize = old[prefix..].chars().rev().zip(new[prefix..].chars().rev())
+        .take_while(|(a,b)| a == b).map(|(c,_)| c.len_utf8()).sum();
+    (prefix, old.len()-suffix, new.len()-suffix)
+}
+
+fn disk_text(path: &Path) -> Result<Option<String>, String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+struct Project {
+    layout: ProjectLayout,
+    buffer: EditorBuffer,
+    journal: Journal,
+    engine: ObjectEngine,
+    last_disk: Option<String>,
+    title: String,
+    recovery: bool,
+}
+
+impl Project {
+    fn open(root: &Path, create: bool) -> Result<Self, String> {
+        if !root.is_dir() { return Err("작품 폴더를 선택하세요.".into()); }
+        let layout = ProjectLayout::new(root);
+        let last_disk = disk_text(&layout.main_txt)?;
+        if create && (last_disk.is_some() || layout.database.exists()) {
+            return Err("이미 작품 데이터가 있습니다. 작품 열기를 사용하세요.".into());
+        }
+        if !create && last_disk.is_none() && !layout.database.exists() {
+            return Err("작품 파일이 없습니다. 새 작품을 사용하세요.".into());
+        }
+        let (journal, restored, recovery) =
+            Journal::open(&layout.database, last_disk.as_deref().unwrap_or(""))?;
+        if recovery {
+            if let Some(original) = &last_disk {
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos();
+                let backup = layout.script_dir.join(format!("main.txt.pre-recovery-{stamp}.bak"));
+                let mut file = fs::OpenOptions::new().write(true).create_new(true)
+                    .open(backup).map_err(|e| format!("복구 백업 실패: {e}"))?;
+                file.write_all(original.as_bytes()).and_then(|_| file.sync_all())
+                    .map_err(|e| format!("복구 백업 실패: {e}"))?;
+            }
+        }
+        let title = journal.title()?.unwrap_or_else(||
+            root.file_name().and_then(|s| s.to_str()).unwrap_or("새 작품").to_owned());
+        let mut project = Self { layout, buffer: EditorBuffer::new(restored), journal,
+            engine: ObjectEngine::new(), last_disk, title, recovery };
+        project.reindex()?;
+        Ok(project)
+    }
+
+    fn reindex(&mut self) -> Result<(), String> {
+        let mut engine = ObjectEngine::new();
+        for object in self.journal.load_objects()? {
+            engine.register_with_id(&object.id, &object.name, &object.category);
+            for alias in object.aliases { engine.add_alias(&object.id, &alias); }
+        }
+        for line in self.buffer.text.lines() {
+            for object in parse_line(line).explicit_objects {
+                let id = engine.register(&object.name, &object.object_type);
+                if let Some(alias) = &object.alias { engine.add_alias(&id, alias); }
+                self.journal.save_object(&id, &object.name, &object.object_type,
+                    object.alias.as_deref())?;
+            }
+        }
+        self.engine = engine;
+        Ok(())
+    }
+
+    fn edit(&mut self, new: &str) -> Result<(), String> {
+        if self.buffer.text == new { return Ok(()); }
+        let (start, end, new_end) = replacement(&self.buffer.text, new);
+        self.buffer.change(&mut self.journal, start, end, &new[start..new_end])?;
+        self.reindex()
+    }
+
+    fn undo(&mut self) -> Result<(), String> {
+        self.buffer.undo(&mut self.journal)?;
+        self.reindex()
+    }
+
+    fn redo(&mut self) -> Result<(), String> {
+        self.buffer.redo(&mut self.journal)?;
+        self.reindex()
+    }
+
+    fn dirty(&self) -> bool {
+        self.last_disk.as_deref() != Some(self.buffer.text.as_str())
+    }
+
+    fn save(&mut self) -> Result<(), String> {
+        // Never overwrite a file edited externally since the project was opened.
+        if disk_text(&self.layout.main_txt)? != self.last_disk {
+            return Err("외부에서 원고가 변경되었습니다. 덮어쓰기를 중단합니다. SQLite 저널은 보존됩니다.".into());
+        }
+        self.journal.snapshot(&self.buffer.text, "desktop-save")?;
+        self.layout.save_manuscript_atomic(&self.buffer.text).map_err(|e| e.to_string())?;
+        self.last_disk = Some(self.buffer.text.clone());
+        self.recovery = false;
+        Ok(())
+    }
+
+    fn export(&self, format: &str, path: &Path) -> Result<(), String> {
+        let text = &self.buffer.text;
+        let bytes = match format {
+            "docx" => export_docx::generate_docx(text, &self.title),
+            "hwpx" => export_hwpx::generate_hwpx(text, &self.title),
+            "pdf" => export_pdf::generate_pdf(text, &self.title),
+            "txt" => export_clean_text(text, ExportOptions::default()).into_bytes(),
+            _ => return Err("지원하지 않는 형식".into()),
+        };
+        // Export is not allowed to replace manuscript or project database.
+        // create_new also rejects existing files, symlinks and hard links.
+        let mut file = fs::OpenOptions::new().create_new(true).write(true)
+            .open(path).map_err(|e| format!("새 파일로 내보내기 실패: {e}"))?;
+        file.write_all(&bytes).and_then(|_| file.sync_all()).map_err(|e| e.to_string())
+    }
+}
+
+#[derive(Default)]
+struct Desktop {
+    project: Option<Project>,
+    status: String,
+    selected: Option<String>,
+    filter: String,
+    preview: bool,
+    history: Option<Vec<HistoryItem>>,
+    help: bool,
+    pane: usize,
+    title_dialog: Option<String>,
+    confirm_save: bool,
+}
+
+impl Desktop {
+    fn open(&mut self, create: bool) {
+        if self.project.as_ref().is_some_and(Project::dirty) {
+            self.status = "현재 원고를 먼저 저장하세요.".into();
+            return;
+        }
+        if let Some(root) = rfd::FileDialog::new().pick_folder() {
+            match Project::open(&root, create) {
+                Ok(project) => {
+                    self.status = if project.recovery {
+                        "SQLite 복구본과 TXT가 다릅니다. TXT 백업 완료. 확인 후 저장하세요.".into()
+                    } else { "작품 열기 완료".into() };
+                    self.project = Some(project);
+                    self.selected = None;
+                    self.filter.clear();
+                    self.history = None;
+                    self.preview = false;
+                    self.pane = 1;
+                }
+                Err(e) => self.status = e,
+            }
+        }
+    }
+
+    fn report(&mut self, result: Result<(), String>, success: &str) {
+        self.status = match result { Ok(()) => success.into(), Err(e) => e };
+    }
+
+    fn save(&mut self) {
+        if let Some(project) = &self.project {
+            if project.recovery { self.confirm_save = true; return; }
+        }
+        self.save_confirmed();
+    }
+
+    fn save_confirmed(&mut self) {
+        if let Some(project) = &mut self.project {
+            let result = project.save();
+            self.report(result, "원고 및 SQLite 저장 완료");
+        }
+    }
+
+    fn undo(&mut self, redo: bool) {
+        if let Some(project) = &mut self.project {
+            let result = if redo { project.redo() } else { project.undo() };
+            self.report(result, if redo { "다시 실행" } else { "실행 취소" });
+        }
+    }
+
+    fn show_history(&mut self) {
+        if let Some(project) = &self.project {
+            match project.journal.history(60) {
+                Ok(items) => self.history = Some(items),
+                Err(e) => self.status = e,
+            }
+        }
+    }
+
+    fn export(&mut self, format: &str) {
+        if let Some(project) = &self.project {
+            if let Some(path) = rfd::FileDialog::new().add_filter(format, &[format])
+                .set_file_name(format!("작품.{format}")).save_file() {
+                let result = project.export(format, &path);
+                self.report(result, "내보내기 완료");
+            }
+        }
+    }
+}
+
+impl eframe::App for Desktop {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let editor_id = egui::Id::new("manuscript");
+        let index_id = egui::Id::new("object-filter");
+        let detail_id = egui::Id::new("details-focus");
+        let shortcut = |key| ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, key));
+        if shortcut(Key::N) { self.open(true); }
+        if shortcut(Key::O) { self.open(false); }
+        if shortcut(Key::S) { self.save(); }
+        if shortcut(Key::Z) { self.undo(false); }
+        if shortcut(Key::U) { self.undo(true); }
+        if shortcut(Key::T) { self.title_dialog = self.project.as_ref().map(|p| p.title.clone()); }
+        let shifted = Modifiers::COMMAND | Modifiers::SHIFT;
+        if ctx.input_mut(|i| i.consume_key(shifted, Key::P)) { self.preview = !self.preview; }
+        if ctx.input_mut(|i| i.consume_key(shifted, Key::H)) { self.show_history(); }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1)) { self.help = !self.help; }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F6)) {
+            self.pane = (self.pane + 1) % 3;
+            ctx.memory_mut(|m| m.request_focus([index_id, editor_id, detail_id][self.pane]));
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.help = false; self.history = None; self.preview = false;
+            self.title_dialog = None; self.confirm_save = false; self.pane = 1;
+            ctx.memory_mut(|m| m.request_focus(editor_id));
+        }
+
+        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.heading("repo");
+                if ui.button("새 작품").clicked() { self.open(true); }
+                if ui.button("작품 열기").clicked() { self.open(false); }
+                ui.add_enabled_ui(self.project.is_some(), |ui| {
+                    if ui.button("저장").clicked() { self.save(); }
+                    if ui.button("실행 취소").clicked() { self.undo(false); }
+                    if ui.button("다시 실행").clicked() { self.undo(true); }
+                    if ui.button("미리보기").clicked() { self.preview = !self.preview; }
+                    if ui.button("이력").clicked() { self.show_history(); }
+                    ui.menu_button("내보내기", |ui| {
+                        for format in ["docx", "hwpx", "pdf", "txt"] {
+                            if ui.button(format.to_uppercase()).clicked() {
+                                self.export(format);
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                });
+                if ui.button("F1 도움말").clicked() { self.help = !self.help; }
+            });
+        });
+        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
+            ui.label(&self.status);
+            if let Some(p) = &self.project {
+                ui.label(format!("{} · {}자 · {}", p.layout.root.display(),
+                    p.buffer.text.chars().count(), if p.dirty() { "TXT 미저장" } else { "저장됨" }));
+            }
+        });
+        egui::SidePanel::left("objects").default_width(200.0).min_width(140.0).show(ctx, |ui| {
+            ui.heading("오브젝트");
+            ui.add(TextEdit::singleline(&mut self.filter).id(index_id).hint_text("검색"));
+            if let Some(p) = &self.project {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for object in p.engine.entities() {
+                        if !object.name.contains(&self.filter) &&
+                            !object.aliases.iter().any(|a| a.contains(&self.filter)) { continue; }
+                        if ui.selectable_label(self.selected.as_deref() == Some(object.id.as_str()),
+                            format!("{} · {}", object.name, object.category)).clicked() {
+                            self.selected = Some(object.id.clone());
+                        }
+                    }
+                });
+            }
+        });
+        egui::SidePanel::right("details").default_width(260.0).min_width(180.0).show(ctx, |ui| {
+            ui.heading(if self.preview { "서식 미리보기" } else { "상세 정보" });
+            if ui.interact(ui.available_rect_before_wrap(), detail_id, egui::Sense::focusable_noninteractive()).has_focus() {
+                ui.label("F6 · Esc: 원고로 이동");
+            }
+            if let Some(p) = &self.project {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    if self.preview {
+                        for line in p.buffer.text.lines() {
+                            let parsed = parse_line(line);
+                            let text = RichText::new(parsed.content);
+                            match parsed.kind {
+                                ElementKind::Scene => { ui.label(text.strong().size(18.0)); }
+                                ElementKind::Dialogue => { ui.label(text.color(Color32::from_rgb(70, 140, 220))); }
+                                ElementKind::Description => { ui.label(text.italics()); }
+                                ElementKind::Narration => { ui.label(text.color(Color32::from_rgb(120, 150, 100))); }
+                                ElementKind::Note => {}
+                                _ => { ui.label(text); }
+                            }
+                        }
+                    } else if let Some(object) = self.selected.as_deref().and_then(|id| p.engine.get_by_id(id)) {
+                        ui.heading(&object.name);
+                        ui.label(format!("유형: {}", object.category));
+                        ui.label(format!("별칭: {}", object.aliases.join(", ")));
+                        ui.separator();
+                        for mention in p.engine.scan_document(&p.buffer.text).iter()
+                            .filter(|m| m.object_id == object.id) {
+                            ui.label(format!("{}행 · {}", mention.line_index + 1, mention.matched_name));
+                        }
+                    } else {
+                        ui.label("[[이름]] · [[장소:서울역]]");
+                        ui.label("[[별칭|이름]] · // 메모");
+                        ui.label("@@ 대사 @@ · ## 지문 ## · ₩₩ 나레이션 ₩₩");
+                    }
+                });
+            }
+        });
+        egui::CentralPanel::default().show(ctx, |ui| {
+            if let Some(p) = &mut self.project {
+                ui.heading(&p.title);
+                let mut text = p.buffer.text.clone();
+                let response = egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.add(TextEdit::multiline(&mut text).id(editor_id)
+                        .desired_width(f32::INFINITY).desired_rows(24)
+                        .font(egui::TextStyle::Body))
+                }).inner;
+                if response.changed() {
+                    self.status = match p.edit(&text) {
+                        Ok(()) => "SQLite 편집 기록 저장 · Ctrl/Cmd+S: TXT 저장".into(),
+                        Err(e) => format!("편집 기록 오류: {e}"),
+                    };
+                }
+            } else {
+                ui.centered_and_justified(|ui| { ui.label("새 작품 또는 기존 작품 폴더를 선택하세요."); });
+            }
+        });
+        if self.help {
+            egui::Window::new("도움말").open(&mut self.help).show(ctx, |ui| {
+                ui.label("Ctrl/Cmd+N/O/S: 새 작품 / 열기 / 저장");
+                ui.label("Ctrl/Cmd+Z/U: 실행 취소 / 다시 실행");
+                ui.label("Ctrl/Cmd+T: 제목 변경");
+                ui.label("Ctrl/Cmd+Shift+P/H: 미리보기 / 이력");
+                ui.label("F6: 패널 전환 · Esc: 원고 포커스");
+            });
+        }
+        if let Some(items) = &self.history {
+            let mut keep = true;
+            let mut restore = None;
+            egui::Window::new("편집 이력").open(&mut keep).show(ctx, |ui| {
+                egui::ScrollArea::vertical().max_height(350.0).show(ui, |ui| {
+                    for item in items {
+                        ui.label(item.label());
+                        if let HistoryItem::Snapshot { content, .. } = item {
+                            if ui.button("이 저장본을 원고로 복원").clicked() { restore = Some(content.clone()); }
+                        }
+                    }
+                });
+            });
+            if let Some(text) = restore {
+                if let Some(p) = &mut self.project {
+                    let result = p.edit(&text);
+                    self.report(result, "저장본 복원 · Ctrl/Cmd+S로 TXT 저장");
+                }
+                keep = false;
+            }
+            if !keep { self.history = None; }
+        }
+        if let Some(mut title) = self.title_dialog.take() {
+            let mut keep = true;
+            let mut apply = false;
+            egui::Window::new("작품 제목").open(&mut keep).show(ctx, |ui| {
+                ui.text_edit_singleline(&mut title);
+                if ui.button("적용").clicked() { apply = true; }
+            });
+            if apply && !title.trim().is_empty() {
+                if let Some(p) = &mut self.project {
+                    match p.journal.set_title(title.trim()) {
+                        Ok(()) => p.title = title.trim().to_owned(),
+                        Err(e) => self.status = e,
+                    }
+                }
+            } else if keep { self.title_dialog = Some(title); }
+        }
+        if self.confirm_save {
+            let mut proceed = false;
+            let mut cancel = false;
+            egui::Window::new("복구 원고 저장").collapsible(false).show(ctx, |ui| {
+                ui.label("복구본으로 TXT를 교체합니다. 기존 TXT 백업은 유지됩니다.");
+                if ui.button("복구본 저장").clicked() { proceed = true; }
+                if ui.button("취소").clicked() { cancel = true; }
+            });
+            if proceed || cancel { self.confirm_save = false; }
+            if proceed { self.save_confirmed(); }
+        }
+    }
+}
+
+fn install_korean_font(ctx: &egui::Context) {
+    // Use the platform-installed Korean font rather than redistributing a font.
+    let windows = std::env::var_os("WINDIR").map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("C:/Windows")).join("Fonts/malgun.ttf");
+    let candidates = [windows, PathBuf::from("/System/Library/Fonts/AppleSDGothicNeo.ttc"),
+        PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")];
+    if let Some(bytes) = candidates.iter().find_map(|path| fs::read(path).ok()) {
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.font_data.insert("korean-system".into(), egui::FontData::from_owned(bytes).into());
+        fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "korean-system".into());
+        fonts.families.entry(egui::FontFamily::Monospace).or_default().push("korean-system".into());
+        ctx.set_fonts(fonts);
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([1200.0, 800.0])
+            .with_min_inner_size([800.0, 480.0]),
+        ..Default::default()
+    };
+    eframe::run_native("repo · Rust Desktop Preview", options, Box::new(|cc| {
+        install_korean_font(&cc.egui_ctx);
+        Ok(Box::new(Desktop::default()))
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn replacement_preserves_utf8_and_suffix() {
+        for (old, new) in [("철수😀는 학교에 간다", "철수😀는 집에 간다"),
+            ("가나다", "가나"), ("", "한글"), ("한글", ""), ("a", "a"), ("a\r\nb", "a\nb")] {
+            let (start, end, new_end) = replacement(old, new);
+            let mut result = old.to_owned();
+            result.replace_range(start..end, &new[start..new_end]);
+            assert_eq!(result, new);
+        }
+    }
+    #[test]
+    fn external_change_cannot_be_overwritten() {
+        let root = std::env::temp_dir().join(format!("repo-desktop-test-{}-{}",
+            std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&root).unwrap();
+        let mut p = Project::open(&root, true).unwrap();
+        p.edit("[[김철수]]가 왔다.").unwrap();
+        p.save().unwrap();
+        p.edit("김철수가 갔다.").unwrap();
+        fs::write(&p.layout.main_txt, "외부 편집").unwrap();
+        assert!(p.save().is_err());
+        assert_eq!(fs::read_to_string(&p.layout.main_txt).unwrap(), "외부 편집");
+        drop(p);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
