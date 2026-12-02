@@ -212,6 +212,21 @@ impl Project {
         self.reindex()
     }
 
+    fn restore_deleted(&mut self, at: usize, deleted: &str) -> Result<usize, String> {
+        // Insert at a Unicode character position. Never replace the selection.
+        let offset = char_to_byte(&self.buffer.text, at);
+        let mut text = self.buffer.text.clone();
+        text.insert_str(offset, deleted);
+        self.edit(&text)?;
+        Ok(text[..offset + deleted.len()].chars().count())
+    }
+
+    fn restore_snapshot(&mut self, content: &str) -> Result<(), String> {
+        // Keep a separate recovery point before a whole-document replacement.
+        self.journal.snapshot(&self.buffer.text, "before-desktop-restore")?;
+        self.edit(content)
+    }
+
     fn undo(&mut self) -> Result<(), String> {
         self.buffer.undo(&mut self.journal)?;
         self.reindex()
@@ -271,6 +286,7 @@ struct Desktop {
     allow_close: bool,
     selection: (usize, usize),
     pending_selection: Option<(usize, usize)>,
+    history_restore: Option<HistoryItem>,
 }
 
 impl Desktop {
@@ -289,6 +305,7 @@ impl Desktop {
                     self.selected = None;
                     self.filter.clear();
                     self.history = None;
+                    self.history_restore = None;
                     self.preview = false;
                     self.pane = 1;
                     self.selection = (0, 0);
@@ -413,7 +430,7 @@ impl eframe::App for Desktop {
             ctx.memory_mut(|m| m.request_focus([index_id, editor_id, detail_id][self.pane]));
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-            self.help = false; self.history = None; self.preview = false;
+            self.help = false; self.history = None; self.history_restore = None; self.preview = false;
             self.title_dialog = None; self.confirm_save = false; self.confirm_close = false; self.pane = 1;
             ctx.memory_mut(|m| m.request_focus(editor_id));
         }
@@ -568,20 +585,57 @@ impl eframe::App for Desktop {
                 egui::ScrollArea::vertical().max_height(350.0).show(ui, |ui| {
                     for item in items {
                         ui.label(item.label());
-                        if let HistoryItem::Snapshot { content, .. } = item {
-                            if ui.button("이 저장본을 원고로 복원").clicked() { restore = Some(content.clone()); }
+                        match item {
+                            HistoryItem::Snapshot { .. } => {
+                                if ui.button("이 저장본을 원고로 복원").clicked() { restore = Some(item.clone()); }
+                            }
+                            HistoryItem::Deletion { .. } => {
+                                if ui.button("삭제 문장을 커서 위치에 삽입").clicked() { restore = Some(item.clone()); }
+                            }
                         }
                     }
                 });
             });
-            if let Some(text) = restore {
-                if let Some(p) = &mut self.project {
-                    let result = p.edit(&text);
-                    self.report(result, "저장본 복원 · Ctrl/Cmd+S로 TXT 저장");
-                }
+            if let Some(item) = restore {
+                self.history_restore = Some(item);
                 keep = false;
             }
             if !keep { self.history = None; }
+        }
+        if let Some(item) = self.history_restore.take() {
+            let mut accept = false;
+            let mut cancel = false;
+            egui::Window::new("복원 확인").collapsible(false).show(ctx, |ui| {
+                let (content, label) = match &item {
+                    HistoryItem::Snapshot { content, .. } => (content, "현재 원고의 저장본을 남긴 후 전체 원고를 교체합니다."),
+                    HistoryItem::Deletion { content, .. } => (content, "원고 커서 위치에 삽입합니다. 기존 선택 영역은 삭제하지 않습니다."),
+                };
+                ui.label(label);
+                egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| { ui.label(content); });
+                if ui.button("복원").clicked() { accept = true; }
+                if ui.button("취소").clicked() { cancel = true; }
+            });
+            if accept {
+                if let Some(p) = &mut self.project {
+                    match item {
+                        HistoryItem::Snapshot { content, .. } => {
+                            let result = p.restore_snapshot(&content);
+                            if result.is_ok() { self.pending_selection = Some((0, 0)); }
+                            self.report(result, "저장본 복원 완료 · TXT 저장 필요");
+                        }
+                        HistoryItem::Deletion { content, .. } => {
+                            let start = self.selection.0.max(self.selection.1);
+                            match p.restore_deleted(start, &content) {
+                                Ok(end) => {
+                                    self.pending_selection = Some((end, end));
+                                    self.status = "삭제 문장 복원 완료 · TXT 저장 필요".into();
+                                }
+                                Err(e) => self.status = e,
+                            }
+                        }
+                    }
+                }
+            } else if !cancel { self.history_restore = Some(item); }
         }
         if let Some(mut title) = self.title_dialog.take() {
             let mut keep = true;
@@ -742,6 +796,27 @@ mod tests {
         let n: i64 = db.query_row("SELECT COUNT(*) FROM objects", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 2);
         drop(db);
+        drop(p);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn restores_deleted_unicode_and_preserves_pre_restore_snapshot() {
+        let root = std::env::temp_dir().join(format!("repo-restore-test-{}-{}",
+            std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&root).unwrap();
+        let mut p = Project::open(&root, true).unwrap();
+        p.edit("가😀나다").unwrap();
+        p.edit("가😀다").unwrap();
+        assert_eq!(p.restore_deleted(2, "나").unwrap(), 3);
+        assert_eq!(p.buffer.text, "가😀나다");
+        p.undo().unwrap();
+        assert_eq!(p.buffer.text, "가😀다");
+        p.restore_snapshot("이전 원고").unwrap();
+        assert_eq!(p.buffer.text, "이전 원고");
+        assert!(p.journal.history(60).unwrap().iter().any(|i| matches!(i,
+            HistoryItem::Snapshot { reason, content, .. } if reason == "before-desktop-restore" && content == "가😀다")));
+        p.undo().unwrap();
+        assert_eq!(p.buffer.text, "가😀다");
         drop(p);
         fs::remove_dir_all(root).unwrap();
     }
