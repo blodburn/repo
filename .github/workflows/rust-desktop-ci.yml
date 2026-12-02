@@ -78,3 +78,46 @@ jobs:
           name: repo-desktop-lockfile-${{ matrix.os }}
           path: desktop/Cargo.lock
           if-no-files-found: error
+  pdf-render:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install PDF renderer and Korean fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y poppler-utils poppler-data fonts-nanum
+      - name: Generate Korean multi-page manuscript and validate extracted text
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/pdf-check
+          python3 - <<'PY'
+          from pathlib import Path
+          text = '\n'.join(f'행 {i:03d} 한글 원고' for i in range(1, 91))
+          Path('dist/pdf-check/manuscript.txt').write_text(text + '\n// 비밀메모', encoding='utf-8')
+          PY
+          cargo run --locked -- --export pdf dist/pdf-check/manuscript.txt dist/pdf-check/manuscript.pdf
+          pdfinfo dist/pdf-check/manuscript.pdf > dist/pdf-check/info.txt
+          pdftotext -layout dist/pdf-check/manuscript.pdf dist/pdf-check/extracted.txt
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          root = Path('dist/pdf-check')
+          info = (root / 'info.txt').read_text()
+          pages = int(re.search(r'^Pages:\s+(\d+)', info, re.M).group(1))
+          assert pages == 3, info
+          text = re.sub(r'\s+', '', (root / 'extracted.txt').read_text())
+          for i in range(1, 91):
+              assert f'행{i:03d}한글원고' in text, i
+          assert '비밀메모' not in text
+          print('PASS: 3 pages, all 90 Korean lines, note excluded')
+          PY
+          pdftoppm -r 120 -png dist/pdf-check/manuscript.pdf dist/pdf-check/page
+          test -s dist/pdf-check/page-1.png
+          test -s dist/pdf-check/page-3.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: repo-korean-pdf-render-check
+          path: dist/pdf-check/
+          if-no-files-found: error
