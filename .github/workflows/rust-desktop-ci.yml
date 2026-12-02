@@ -3,17 +3,18 @@ on:
   push:
     branches: [feature/rust-desktop-restore]
     paths: ['desktop/**', 'core/**', 'rust/src/**', '.github/workflows/rust-desktop-ci.yml']
-  pull_request:
-    paths: ['desktop/**', 'core/**', 'rust/src/**', '.github/workflows/rust-desktop-ci.yml']
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: rust-desktop-preview-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   verify:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-14, windows-2022]
+        os: [macos-latest, windows-2022]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -25,11 +26,55 @@ jobs:
         run: cargo +stable test --manifest-path desktop/Cargo.toml
       - name: Build desktop preview
         run: cargo +stable build --release --locked --manifest-path desktop/Cargo.toml
+      - name: Package macOS application
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/repo.app/Contents/MacOS
+          cp desktop/target/release/repo-desktop dist/repo.app/Contents/MacOS/repo
+          chmod +x dist/repo.app/Contents/MacOS/repo
+          cat > dist/repo.app/Contents/Info.plist <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key><string>repo</string>
+            <key>CFBundleIdentifier</key><string>com.blodburn.repo.desktop.preview</string>
+            <key>CFBundleName</key><string>repo</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>0.4.2</string>
+            <key>CFBundleVersion</key><string>1</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          plutil -lint dist/repo.app/Contents/Info.plist
+          file dist/repo.app/Contents/MacOS/repo
+          codesign --force --sign - --timestamp=none dist/repo.app
+          codesign --verify --strict dist/repo.app
+          ditto -c -k --sequesterRsrc --keepParent dist/repo.app dist/repo-Rust-GUI-macOS.zip
+          (cd dist && shasum -a 256 repo-Rust-GUI-macOS.zip > repo-Rust-GUI-macOS.zip.sha256)
+      - name: Package Windows application
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item desktop/target/release/repo-desktop.exe dist/repo-Rust-GUI-Windows-x64.exe
+          $hash = (Get-FileHash dist/repo-Rust-GUI-Windows-x64.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  repo-Rust-GUI-Windows-x64.exe" | Set-Content -Encoding ascii dist/repo-Rust-GUI-Windows-x64.exe.sha256
       - name: Upload preview (not a release)
         uses: actions/upload-artifact@v4
         with:
           name: repo-desktop-preview-${{ matrix.os }}
           path: |
-            desktop/target/release/repo-desktop
-            desktop/target/release/repo-desktop.exe
+            dist/*.zip
+            dist/*.exe
+            dist/*.sha256
+          if-no-files-found: error
+      - name: Upload resolved dependency lockfile
+        uses: actions/upload-artifact@v4
+        with:
+          name: repo-desktop-lockfile-${{ matrix.os }}
+          path: desktop/Cargo.lock
           if-no-files-found: error
