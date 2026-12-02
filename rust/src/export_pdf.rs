@@ -1,97 +1,157 @@
-//! PDF screenplay document generator.
-
+//! Searchable Korean manuscript PDF with real A4 pagination.
+//! Uses a predefined Adobe-Korea1 CID font. Font substitution is required
+//! on readers without this font; this is not an embedded-font/PDF-A exporter.
+use std::collections::BTreeSet;
+use std::fmt::Write;
 use repo_core::syntax::{parse_line, ElementKind};
 
-pub fn generate_pdf(manuscript: &str, title: &str) -> Vec<u8> {
-    let mut stream_content = String::new();
-    stream_content.push_str("BT\n/F1 12 Tf\n16 TL\n");
+const COLUMNS: usize = 37; // 37 * 12 pt <= 451 pt printable width
+const ROWS: usize = 44; // 44 rows at 16 pt; bottom margin stays >= 72 pt
 
-    let mut y = 780.0;
-    stream_content.push_str(&format!("72 {} Td\n", y));
+fn hex_char(ch: char) -> String {
+    let mut units = [0u16; 2];
+    ch.encode_utf16(&mut units).iter().map(|u| format!("{u:04X}")).collect::<Vec<_>>().join("")
+}
 
-    if !title.is_empty() {
-        let escaped_title = title.replace('\\', "\\\\").replace('(', "\\(").replace(')', "\\)");
-        stream_content.push_str(&format!("({}) Tj T*\n", escaped_title));
-        y -= 24.0;
+fn wrap_line(line: &str, rows: &mut Vec<String>) {
+    // Full-em conservative wrapping; do not split a UTF-16 surrogate pair.
+    let line = line.replace('\t', "    ");
+    if line.is_empty() {
+        rows.push(String::new());
+        return;
     }
+    let mut row = String::new();
+    let mut count = 0;
+    for ch in line.chars().filter(|c| !c.is_control()) {
+        if count == COLUMNS {
+            rows.push(std::mem::take(&mut row));
+            count = 0;
+        }
+        row.push(ch);
+        count += 1;
+    }
+    rows.push(row);
+}
 
+fn unicode_cmap(chars: &BTreeSet<char>) -> Vec<u8> {
+    let mut cmap = String::from("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /RepoUnicode def\n/CMapType 2 def\n3 begincodespacerange\n<0000> <D7FF>\n<D800DC00> <DBFFDFFF>\n<E000> <FFFF>\nendcodespacerange\n");
+    let codes: Vec<String> = chars.iter().copied().map(hex_char).collect();
+    for block in codes.chunks(100) {
+        writeln!(cmap, "{} beginbfchar", block.len()).unwrap();
+        for code in block {
+            writeln!(cmap, "<{code}> <{code}>").unwrap();
+        }
+        cmap.push_str("endbfchar\n");
+    }
+    cmap.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
+    cmap.into_bytes()
+}
+
+fn stream(bytes: &[u8]) -> Vec<u8> {
+    let mut result = format!("<< /Length {} >>\nstream\n", bytes.len()).into_bytes();
+    result.extend_from_slice(bytes);
+    result.extend_from_slice(b"\nendstream");
+    result
+}
+
+pub fn generate_pdf(manuscript: &str, title: &str) -> Vec<u8> {
+    let mut rows = Vec::new();
+    if !title.is_empty() {
+        for line in title.lines() { wrap_line(line, &mut rows); }
+        rows.push(String::new());
+    }
     for line in manuscript.lines() {
         let parsed = parse_line(line);
-        if parsed.kind == ElementKind::Note {
-            continue;
-        }
-
-        if parsed.kind == ElementKind::Empty {
-            stream_content.push_str("T*\n");
-            y -= 16.0;
-            continue;
-        }
-
+        if parsed.kind == ElementKind::Note { continue; }
         let prefix = match parsed.kind {
             ElementKind::Scene => "[SCENE] ",
             ElementKind::Dialogue => "    ",
             ElementKind::Narration => "  (Narration) ",
             _ => "",
         };
+        wrap_line(&format!("{prefix}{}", parsed.content), &mut rows);
+    }
+    if rows.is_empty() { rows.push(String::new()); }
+    let chars = rows.iter().flat_map(|row| row.chars()).collect::<BTreeSet<_>>();
+    let pages: Vec<&[String]> = rows.chunks(ROWS).collect();
 
-        let formatted = format!("{}{}", prefix, parsed.content);
-        let escaped = formatted.replace('\\', "\\\\").replace('(', "\\(").replace(')', "\\)");
-        stream_content.push_str(&format!("({}) Tj T*\n", escaped));
-        y -= 16.0;
+    // Object IDs 1..6: catalog, pages, Type0, CIDFont, descriptor, ToUnicode.
+    // Each page gets its own content stream and page object.
+    let kids = (0..pages.len()).map(|i| format!("{} 0 R", 7 + i * 2)).collect::<Vec<_>>().join(" ");
+    let mut objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        format!("<< /Type /Pages /Kids [{kids}] /Count {} >>", pages.len()).into_bytes(),
+        b"<< /Type /Font /Subtype /Type0 /BaseFont /HYSMyeongJo-Medium /Encoding /UniKS-UTF16-H /DescendantFonts [4 0 R] /ToUnicode 6 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /CIDFontType0 /BaseFont /HYSMyeongJo-Medium /CIDSystemInfo << /Registry (Adobe) /Ordering (Korea1) /Supplement 2 >> /FontDescriptor 5 0 R /DW 1000 >>".to_vec(),
+        b"<< /Type /FontDescriptor /FontName /HYSMyeongJo-Medium /Flags 6 /FontBBox [-100 -250 1100 1000] /ItalicAngle 0 /Ascent 880 /Descent -120 /CapHeight 700 /StemV 80 >>".to_vec(),
+        stream(&unicode_cmap(&chars)),
+    ];
+    for (i, lines) in pages.iter().enumerate() {
+        let content_id = 8 + i * 2;
+        objects.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595.28 841.89] /Resources << /Font << /F1 3 0 R >> >> /Contents {content_id} 0 R >>").into_bytes());
+        let mut body = String::from("BT\n/F1 12 Tf\n16 TL\n72 780 Td\n");
+        for line in *lines {
+            let hex: String = line.chars().map(hex_char).collect::<Vec<_>>().join("");
+            writeln!(body, "<{hex}> Tj T*").unwrap();
+        }
+        body.push_str("ET\n");
+        objects.push(stream(body.as_bytes()));
+    }
+    let mut pdf = b"%PDF-1.5\n%\xE2\xE3\xCF\xD3\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, obj) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        pdf.extend_from_slice(obj);
+        pdf.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = pdf.len();
+    let size = objects.len() + 1;
+    pdf.extend_from_slice(format!("xref\n0 {size}\n0000000000 65535 f \n").as_bytes());
+    for offset in offsets {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(format!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+    pdf
+}
 
-        if y < 72.0 {
-            // End page and continue (for single page representation or stream continuation)
-            y = 780.0;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn korean_text_is_utf16_and_mapped() {
+        let pdf = generate_pdf("@@ 한글 대사 @@\n// 비밀메모", "작품");
+        let s = String::from_utf8_lossy(&pdf);
+        assert!(s.contains("/UniKS-UTF16-H"));
+        assert!(s.contains("/ToUnicode 6 0 R"));
+        assert!(s.contains("<D55CAE00>") || s.contains("D55CAE00"));
+        assert!(s.contains("<D55C> <D55C>"));
+        assert!(!s.contains("BE44BC00BAA8BAA8"));
+    }
+
+    #[test]
+    fn long_manuscript_creates_real_pages_with_valid_offsets() {
+        let raw = (0..90).map(|i| format!("행 {i}")).collect::<Vec<_>>().join("\n");
+        let pdf = generate_pdf(&raw, "");
+        let s = String::from_utf8_lossy(&pdf);
+        assert!(s.contains("/Count 3"));
+        assert_eq!(s.matches("/Type /Page /Parent").count(), 3);
+        let xref = pdf.windows(5).position(|w| w == b"xref\n").unwrap();
+        let trailer = format!("startxref\n{xref}\n");
+        assert!(s.contains(&trailer));
+        let table = std::str::from_utf8(&pdf[xref..]).unwrap();
+        for (i, line) in table.lines().skip(3).take(12).enumerate() {
+            let offset: usize = line[..10].parse().unwrap();
+            assert!(pdf[offset..].starts_with(format!("{} 0 obj\n", i+1).as_bytes()));
         }
     }
 
-    stream_content.push_str("ET\n");
-
-    let stream_bytes = stream_content.as_bytes();
-    let stream_len = stream_bytes.len();
-
-    let mut pdf = Vec::new();
-    pdf.extend_from_slice(b"%PDF-1.4\n");
-
-    let mut offsets = Vec::new();
-
-    // Obj 1: Catalog
-    offsets.push(pdf.len());
-    pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
-
-    // Obj 2: Pages
-    offsets.push(pdf.len());
-    pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
-
-    // Obj 3: Page
-    offsets.push(pdf.len());
-    pdf.extend_from_slice(b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595.28 841.89] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n");
-
-    // Obj 4: Font
-    offsets.push(pdf.len());
-    pdf.extend_from_slice(b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n");
-
-    // Obj 5: Contents
-    offsets.push(pdf.len());
-    let stream_header = format!("5 0 obj\n<< /Length {} >>\nstream\n", stream_len);
-    pdf.extend_from_slice(stream_header.as_bytes());
-    pdf.extend_from_slice(stream_bytes);
-    pdf.extend_from_slice(b"\nendstream\nendobj\n");
-
-    // Xref
-    let xref_offset = pdf.len();
-    pdf.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
-    for &off in &offsets {
-        let entry = format!("{:010} 00000 n \n", off);
-        pdf.extend_from_slice(entry.as_bytes());
+    #[test]
+    fn wrapping_keeps_unicode_scalars() {
+        let input = "한".repeat(80) + "😀";
+        let mut rows = Vec::new();
+        wrap_line(&input, &mut rows);
+        assert_eq!(rows.concat(), input);
+        assert!(rows.iter().all(|r| r.chars().count() <= COLUMNS));
     }
-
-    // Trailer
-    let trailer = format!(
-        "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
-        xref_offset
-    );
-    pdf.extend_from_slice(trailer.as_bytes());
-
-    pdf
 }
