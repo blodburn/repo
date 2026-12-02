@@ -31,6 +31,40 @@ fn replacement(old: &str, new: &str) -> (usize, usize, usize) {
     (prefix, old.len()-suffix, new.len()-suffix)
 }
 
+// Color the raw text without changing its contents or cursor offsets.
+fn manuscript_layout(text: &str, font: egui::FontId, default: Color32, dark: bool) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    for line in text.split_inclusive('\n') {
+        let kind = parse_line(line.trim_end_matches(['\r', '\n'])).kind;
+        let color = match kind {
+            ElementKind::Scene => if dark { Color32::from_rgb(240, 190, 100) } else { Color32::from_rgb(125, 75, 12) },
+            ElementKind::Dialogue => if dark { Color32::from_rgb(135, 195, 255) } else { Color32::from_rgb(25, 75, 155) },
+            ElementKind::Description => if dark { Color32::from_rgb(185, 190, 205) } else { Color32::from_rgb(80, 85, 100) },
+            ElementKind::Narration => if dark { Color32::from_rgb(145, 205, 145) } else { Color32::from_rgb(25, 110, 55) },
+            ElementKind::Note => if dark { Color32::from_gray(145) } else { Color32::from_gray(100) },
+            _ => default,
+        };
+        job.append(line, 0.0, egui::TextFormat {
+            font_id: font.clone(), color,
+            italics: matches!(kind, ElementKind::Description | ElementKind::Note),
+            ..Default::default()
+        });
+    }
+    job
+}
+
+fn char_to_byte(text: &str, index: usize) -> usize {
+    text.char_indices().nth(index).map(|(i, _)| i).unwrap_or(text.len())
+}
+
+fn next_mention(engine: &ObjectEngine, text: &str, id: &str, cursor: usize) -> Option<(usize, usize)> {
+    let mut mentions = engine.scan_document(text).into_iter().filter(|m| m.object_id == id);
+    let first = mentions.next()?;
+    let selected = if first.char_offset >= cursor { first }
+        else { mentions.find(|m| m.char_offset >= cursor).unwrap_or(first) };
+    Some((selected.char_offset, selected.char_offset + selected.matched_name.chars().count()))
+}
+
 fn disk_text(path: &Path) -> Result<Option<String>, String> {
     match fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
@@ -235,6 +269,8 @@ struct Desktop {
     confirm_save: bool,
     confirm_close: bool,
     allow_close: bool,
+    selection: (usize, usize),
+    pending_selection: Option<(usize, usize)>,
 }
 
 impl Desktop {
@@ -255,6 +291,8 @@ impl Desktop {
                     self.history = None;
                     self.preview = false;
                     self.pane = 1;
+                    self.selection = (0, 0);
+                    self.pending_selection = Some((0, 0));
                 }
                 Err(e) => self.status = e,
             }
@@ -283,6 +321,44 @@ impl Desktop {
         if let Some(project) = &mut self.project {
             let result = if redo { project.redo() } else { project.undo() };
             self.report(result, if redo { "다시 실행" } else { "실행 취소" });
+        }
+    }
+
+    fn navigate_object(&mut self) {
+        if let (Some(p), Some(id)) = (&self.project, &self.selected) {
+            // Start after the current selection, or after the caret.
+            let start = self.selection.0.max(self.selection.1);
+            self.pending_selection = next_mention(&p.engine, &p.buffer.text, id, start);
+            self.preview = false;
+            if self.pending_selection.is_none() { self.status = "등장 위치가 없습니다.".into(); }
+        }
+    }
+
+    fn register_selection(&mut self) {
+        if let Some(p) = &mut self.project {
+            let start = char_to_byte(&p.buffer.text, self.selection.0.min(self.selection.1));
+            let end = char_to_byte(&p.buffer.text, self.selection.0.max(self.selection.1));
+            p.buffer.cursor = start;
+            let span = if start != end {
+                Some((start, end, p.buffer.text[start..end].to_owned()))
+            } else { p.buffer.word_under_cursor() };
+            if let Some((a, b, word)) = span {
+                let clean = word.trim();
+                if clean.is_empty() || clean.chars().any(|ch| matches!(ch, '\r' | '\n' | '[' | ']' | '|' | ':')) {
+                    self.status = "등록할 이름만 선택하세요.".into();
+                    return;
+                }
+                let mut text = p.buffer.text.clone();
+                let token = format!("[[{clean}]]");
+                text.replace_range(a..b, &token);
+                let after = text[..a + token.len()].chars().count();
+                let result = p.edit(&text);
+                if result.is_ok() {
+                    self.selected = p.engine.lookup(clean).map(str::to_owned);
+                    self.pending_selection = Some((after, after));
+                }
+                self.report(result, "오브젝트 등록 완료");
+            } else { self.status = "등록할 이름에 커서를 놓으세요.".into(); }
         }
     }
 
@@ -321,10 +397,12 @@ impl eframe::App for Desktop {
         let detail_id = egui::Id::new("details-focus");
         let shortcut = |key| ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, key));
         if shortcut(Key::N) { self.open(true); }
-        if shortcut(Key::O) { self.open(false); }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::O)) { self.register_selection(); }
+        else if shortcut(Key::O) { self.open(false); }
         if shortcut(Key::S) { self.save(); }
         if shortcut(Key::Z) { self.undo(false); }
         if shortcut(Key::U) { self.undo(true); }
+        if shortcut(Key::G) { self.navigate_object(); }
         if shortcut(Key::T) { self.title_dialog = self.project.as_ref().map(|p| p.title.clone()); }
         let shifted = Modifiers::COMMAND | Modifiers::SHIFT;
         if ctx.input_mut(|i| i.consume_key(shifted, Key::P)) { self.preview = !self.preview; }
@@ -351,6 +429,8 @@ impl eframe::App for Desktop {
                     if ui.button("다시 실행").clicked() { self.undo(true); }
                     if ui.button("미리보기").clicked() { self.preview = !self.preview; }
                     if ui.button("이력").clicked() { self.show_history(); }
+                    if ui.button("오브젝트 등록").clicked() { self.register_selection(); }
+                    if ui.button("다음 등장").clicked() { self.navigate_object(); }
                     ui.menu_button("내보내기", |ui| {
                         for format in ["docx", "hwpx", "pdf", "txt"] {
                             if ui.button(format.to_uppercase()).clicked() {
@@ -413,7 +493,10 @@ impl eframe::App for Desktop {
                         ui.separator();
                         for mention in p.engine.scan_document(&p.buffer.text).iter()
                             .filter(|m| m.object_id == object.id) {
-                            ui.label(format!("{}행 · {}", mention.line_index + 1, mention.matched_name));
+                            if ui.button(format!("{}행 · {}", mention.line_index + 1, mention.matched_name)).clicked() {
+                                self.pending_selection = Some((mention.char_offset,
+                                    mention.char_offset + mention.matched_name.chars().count()));
+                            }
                         }
                     } else {
                         ui.label("[[이름]] · [[장소:서울역]]");
@@ -427,12 +510,38 @@ impl eframe::App for Desktop {
             if let Some(p) = &mut self.project {
                 ui.heading(&p.title);
                 let mut text = p.buffer.text.clone();
-                let response = egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.add(TextEdit::multiline(&mut text).id(editor_id)
+                let jump = self.pending_selection.take();
+                if let Some((start, end)) = jump {
+                    let len = text.chars().count();
+                    let mut state = TextEdit::load_state(ctx, editor_id).unwrap_or_default();
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(start.min(len)), egui::text::CCursor::new(end.min(len)))));
+                    state.store(ctx, editor_id);
+                    ctx.memory_mut(|m| m.request_focus(editor_id));
+                    self.selection = (start.min(len), end.min(len));
+                }
+                let mut layouter = |ui: &egui::Ui, raw: &str, wrap_width: f32| {
+                    let mut job = manuscript_layout(raw, egui::TextStyle::Body.resolve(ui.style()),
+                        ui.visuals().text_color(), ui.visuals().dark_mode);
+                    job.wrap.max_width = wrap_width;
+                    ui.fonts(|fonts| fonts.layout_job(job))
+                };
+                let output = egui::ScrollArea::vertical().show(ui, |ui| {
+                    let output = TextEdit::multiline(&mut text).id(editor_id)
                         .desired_width(f32::INFINITY).desired_rows(24)
-                        .font(egui::TextStyle::Body))
+                        .font(egui::TextStyle::Body).layouter(&mut layouter).show(ui);
+                    if jump.is_some() {
+                        if let Some(range) = output.cursor_range {
+                            let rect = output.galley.pos_from_cursor(&range.primary).translate(output.galley_pos.to_vec2());
+                            ui.scroll_to_rect(rect, Some(egui::Align::Center));
+                        }
+                    }
+                    output
                 }).inner;
-                if response.changed() {
+                if let Some(range) = output.cursor_range {
+                    self.selection = (range.primary.ccursor.index, range.secondary.ccursor.index);
+                }
+                if output.response.changed() {
                     self.status = match p.edit(&text) {
                         Ok(()) => "SQLite 편집 기록 저장 · Ctrl/Cmd+S: TXT 저장".into(),
                         Err(e) => format!("편집 기록 오류: {e}"),
@@ -447,6 +556,7 @@ impl eframe::App for Desktop {
                 ui.label("Ctrl/Cmd+N/O/S: 새 작품 / 열기 / 저장");
                 ui.label("Ctrl/Cmd+Z/U: 실행 취소 / 다시 실행");
                 ui.label("Ctrl/Cmd+T: 제목 변경");
+                ui.label("Ctrl/Cmd+Shift+O: 오브젝트 등록 · Ctrl/Cmd+G: 다음 등장");
                 ui.label("Ctrl/Cmd+Shift+P/H: 미리보기 / 이력");
                 ui.label("F6: 패널 전환 · Esc: 원고 포커스");
             });
@@ -561,6 +671,27 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn inline_layout_preserves_raw_unicode_and_line_endings() {
+        let raw = "# 장면\r\n@@ 대사 @@\n## 지문 ##\n₩₩ 설명 ₩₩\n// 메모\n😀철수";
+        let job = manuscript_layout(raw, egui::FontId::default(), Color32::BLACK, false);
+        assert_eq!(job.text, raw);
+        assert_eq!(job.sections.len(), 6);
+        assert_ne!(job.sections[0].format.color, job.sections[1].format.color);
+        assert!(job.sections[2].format.italics);
+    }
+    #[test]
+    fn mention_navigation_uses_char_offsets_and_wraps() {
+        let mut engine = ObjectEngine::new();
+        let id = engine.register("철수", "character");
+        engine.add_alias(&id, "김철수");
+        let raw = "😀 김철수가 왔다. 철수는 갔다.";
+        let first = next_mention(&engine, raw, &id, 0).unwrap();
+        assert_eq!(&raw[char_to_byte(raw, first.0)..char_to_byte(raw, first.1)], "김철수");
+        let second = next_mention(&engine, raw, &id, first.1).unwrap();
+        assert_eq!(&raw[char_to_byte(raw, second.0)..char_to_byte(raw, second.1)], "철수");
+        assert_eq!(next_mention(&engine, raw, &id, second.1), Some(first));
+    }
     #[test]
     fn replacement_preserves_utf8_and_suffix() {
         for (old, new) in [("철수😀는 학교에 간다", "철수😀는 집에 간다"),
