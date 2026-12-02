@@ -50,6 +50,64 @@ fn acquire_writer(root: &Path) -> Result<rusqlite::Connection, String> {
     Ok(db)
 }
 
+// Native Swift/Win32 use the same legacy schema. Import only recognized
+// metadata once; never insert legacy revisions into the active replay chain.
+fn table_has(db: &rusqlite::Connection, table: &str, required: &[&str]) -> Result<bool, String> {
+    // Callers supply only constant table names.
+    let mut stmt = db.prepare(&format!("PRAGMA table_info({table})")).map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(1)).map_err(|e| e.to_string())?;
+    let names = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    Ok(required.iter().all(|name| names.iter().any(|n| n == name)))
+}
+
+fn import_legacy_metadata(path: &Path) -> Result<(), String> {
+    let mut db = rusqlite::Connection::open(path).map_err(|e| e.to_string())?;
+    db.busy_timeout(std::time::Duration::from_secs(2)).map_err(|e| e.to_string())?;
+    let tx = db.transaction().map_err(|e| e.to_string())?;
+    let done: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM repo_project_meta WHERE key='legacy-native-import-v1')",
+        [], |r| r.get(0)).map_err(|e| e.to_string())?;
+    if done { return Ok(()); }
+    let has_meta = table_has(&tx, "project_meta", &["key", "value"])?;
+    let has_objects = table_has(&tx, "objects", &["id", "name", "type", "deleted"])?;
+    if has_meta {
+        tx.execute("INSERT OR IGNORE INTO repo_project_meta(key,value)
+                    SELECT 'title',value FROM project_meta WHERE key='title' AND value IS NOT NULL",
+            []).map_err(|e| e.to_string())?;
+    }
+    if has_objects {
+        // Keep existing Rust objects and their IDs. A legacy ID has its own
+        // prefix, so newly allocated Rust IDs cannot collide with it.
+        tx.execute("INSERT OR IGNORE INTO repo_objects(id,canonical_name,category)
+                    SELECT 'LEGACY-' || CAST(o.id AS TEXT), trim(o.name),
+                           COALESCE(NULLIF(trim(o.type),''),'character')
+                    FROM objects o WHERE o.deleted=0 AND trim(o.name)<>''
+                    AND NOT EXISTS(SELECT 1 FROM repo_objects r
+                                   WHERE r.canonical_name=trim(o.name) COLLATE NOCASE)
+                    ORDER BY o.id", []).map_err(|e| e.to_string())?;
+    }
+    if has_meta || has_objects {
+        tx.execute("INSERT INTO repo_project_meta(key,value) VALUES('legacy-native-import-v1','1')",
+            []).map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())
+}
+
+fn legacy_history(path: &Path, limit: usize) -> Result<Vec<HistoryItem>, String> {
+    let db = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| e.to_string())?;
+    if !table_has(&db, "revisions", &["id", "document_id", "content", "reason", "created_at"])? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = db.prepare("SELECT id,content,reason,created_at FROM revisions
+        WHERE document_id='script/main.txt' ORDER BY id DESC LIMIT ?1").map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([limit as i64], |r| Ok(HistoryItem::Snapshot {
+        id: r.get(0)?, content: r.get(1)?,
+        reason: format!("기존 GUI · {}", r.get::<_, String>(2)?), timestamp: r.get(3)?,
+    })).map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
 struct Project {
     _write_lock: rusqlite::Connection,
     layout: ProjectLayout,
@@ -86,6 +144,7 @@ impl Project {
                     .map_err(|e| format!("복구 백업 실패: {e}"))?;
             }
         }
+        import_legacy_metadata(&layout.database)?;
         let title = journal.title()?.unwrap_or_else(||
             root.file_name().and_then(|s| s.to_str()).unwrap_or("새 작품").to_owned());
         let mut project = Self { _write_lock: write_lock, layout, buffer: EditorBuffer::new(restored), journal,
@@ -229,7 +288,10 @@ impl Desktop {
 
     fn show_history(&mut self) {
         if let Some(project) = &self.project {
-            match project.journal.history(60) {
+            match project.journal.history(60).and_then(|mut items| {
+                items.extend(legacy_history(&project.layout.database, 60)?);
+                Ok(items)
+            }) {
                 Ok(items) => self.history = Some(items),
                 Err(e) => self.status = e,
             }
@@ -519,6 +581,37 @@ mod tests {
         drop(first);
         let reopened = Project::open(&root, false).unwrap();
         drop(reopened);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn legacy_native_metadata_and_revisions_remain_readable() {
+        let root = std::env::temp_dir().join(format!("repo-legacy-test-{}-{}",
+            std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(root.join("script")).unwrap();
+        fs::write(root.join("script/main.txt"), "철수가 왔다.").unwrap();
+        let db = rusqlite::Connection::open(root.join("project.sqlite")).unwrap();
+        db.execute_batch("CREATE TABLE project_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+            CREATE TABLE objects(id INTEGER PRIMARY KEY,type TEXT NOT NULL,name TEXT NOT NULL UNIQUE,deleted INTEGER NOT NULL);
+            CREATE TABLE revisions(id INTEGER PRIMARY KEY,document_id TEXT NOT NULL,created_at TEXT NOT NULL,reason TEXT NOT NULL,content TEXT NOT NULL);
+            INSERT INTO project_meta VALUES('title','이전 작품');
+            INSERT INTO objects VALUES(7,'character','철수',0),(8,'location','삭제 장소',1);
+            INSERT INTO revisions VALUES(1,'script/main.txt','2026-01-01','autosave','예전 원고');").unwrap();
+        drop(db);
+        let p = Project::open(&root, false).unwrap();
+        assert_eq!(p.title, "이전 작품");
+        assert_eq!(p.buffer.text, "철수가 왔다.");
+        assert_eq!(p.engine.lookup("철수"), Some("LEGACY-7"));
+        assert!(p.engine.lookup("삭제 장소").is_none());
+        assert!(matches!(&legacy_history(&p.layout.database, 60).unwrap()[0],
+            HistoryItem::Snapshot { content, .. } if content == "예전 원고"));
+        drop(p);
+        let p = Project::open(&root, false).unwrap();
+        assert_eq!(p.engine.count(), 1);
+        let db = rusqlite::Connection::open(&p.layout.database).unwrap();
+        let n: i64 = db.query_row("SELECT COUNT(*) FROM objects", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 2);
+        drop(db);
+        drop(p);
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
