@@ -39,7 +39,19 @@ fn disk_text(path: &Path) -> Result<Option<String>, String> {
     }
 }
 
+// A separate SQLite lock database holds an OS-managed exclusive lock for the
+// lifetime of this desktop project. A process crash releases it automatically.
+// Legacy GUI/TUI binaries do not participate; the TXT conflict check remains.
+fn acquire_writer(root: &Path) -> Result<rusqlite::Connection, String> {
+    let db = rusqlite::Connection::open(root.join(".repo-desktop-writer.sqlite"))
+        .map_err(|e| format!("작품 잠금 파일 오류: {e}"))?;
+    db.busy_timeout(std::time::Duration::from_millis(0)).map_err(|e| e.to_string())?;
+    db.execute_batch("BEGIN EXCLUSIVE").map_err(|e| format!("작품 쓰기 잠금 실패. 다른 Rust GUI에서 열려 있는지 확인하세요: {e}"))?;
+    Ok(db)
+}
+
 struct Project {
+    _write_lock: rusqlite::Connection,
     layout: ProjectLayout,
     buffer: EditorBuffer,
     journal: Journal,
@@ -52,6 +64,7 @@ struct Project {
 impl Project {
     fn open(root: &Path, create: bool) -> Result<Self, String> {
         if !root.is_dir() { return Err("작품 폴더를 선택하세요.".into()); }
+        let write_lock = acquire_writer(root)?;
         let layout = ProjectLayout::new(root);
         let last_disk = disk_text(&layout.main_txt)?;
         if create && (last_disk.is_some() || layout.database.exists()) {
@@ -75,7 +88,7 @@ impl Project {
         }
         let title = journal.title()?.unwrap_or_else(||
             root.file_name().and_then(|s| s.to_str()).unwrap_or("새 작품").to_owned());
-        let mut project = Self { layout, buffer: EditorBuffer::new(restored), journal,
+        let mut project = Self { _write_lock: write_lock, layout, buffer: EditorBuffer::new(restored), journal,
             engine: ObjectEngine::new(), last_disk, title, recovery };
         project.reindex()?;
         Ok(project)
@@ -161,6 +174,8 @@ struct Desktop {
     pane: usize,
     title_dialog: Option<String>,
     confirm_save: bool,
+    confirm_close: bool,
+    allow_close: bool,
 }
 
 impl Desktop {
@@ -234,6 +249,11 @@ impl Desktop {
 
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close
+            && self.project.as_ref().is_some_and(Project::dirty) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.confirm_close = true;
+        }
         let editor_id = egui::Id::new("manuscript");
         let index_id = egui::Id::new("object-filter");
         let detail_id = egui::Id::new("details-focus");
@@ -254,7 +274,7 @@ impl eframe::App for Desktop {
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             self.help = false; self.history = None; self.preview = false;
-            self.title_dialog = None; self.confirm_save = false; self.pane = 1;
+            self.title_dialog = None; self.confirm_save = false; self.confirm_close = false; self.pane = 1;
             ctx.memory_mut(|m| m.request_focus(editor_id));
         }
 
@@ -407,6 +427,34 @@ impl eframe::App for Desktop {
                 }
             } else if keep { self.title_dialog = Some(title); }
         }
+        if self.confirm_close {
+            let mut save = false;
+            let mut journal_only = false;
+            let mut cancel = false;
+            egui::Window::new("작품 종료").collapsible(false).show(ctx, |ui| {
+                ui.label("TXT에 저장하지 않은 편집 내용이 있습니다.");
+                if self.project.as_ref().is_some_and(|p| p.recovery) {
+                    ui.label("복구된 원고를 저장하면 기존 TXT를 교체합니다. 백업은 유지됩니다.");
+                }
+                if ui.button("원고 저장 후 종료").clicked() { save = true; }
+                if ui.button("SQLite 기록만 보존하고 종료").clicked() { journal_only = true; }
+                if ui.button("취소").clicked() { cancel = true; }
+            });
+            if save {
+                if let Some(p) = &mut self.project {
+                    match p.save() {
+                        Ok(()) => { self.allow_close = true; self.confirm_close = false; }
+                        Err(e) => { self.status = e; self.confirm_close = false; }
+                    }
+                }
+            }
+            if journal_only {
+                self.allow_close = true;
+                self.confirm_close = false;
+            }
+            if cancel { self.confirm_close = false; }
+            if self.allow_close { ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
+        }
         if self.confirm_save {
             let mut proceed = false;
             let mut cancel = false;
@@ -460,6 +508,18 @@ mod tests {
             result.replace_range(start..end, &new[start..new_end]);
             assert_eq!(result, new);
         }
+    }
+    #[test]
+    fn second_desktop_writer_is_rejected_and_lock_released() {
+        let root = std::env::temp_dir().join(format!("repo-desktop-lock-test-{}-{}",
+            std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&root).unwrap();
+        let first = Project::open(&root, true).unwrap();
+        assert!(Project::open(&root, false).is_err());
+        drop(first);
+        let reopened = Project::open(&root, false).unwrap();
+        drop(reopened);
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn external_change_cannot_be_overwritten() {
