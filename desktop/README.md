@@ -18,7 +18,7 @@ The central manuscript is editable plain text. The left pane lists recognized
 objects; the right pane shows mentions or formatted preview. Ctrl/Cmd+S saves
 TXT; edits are journaled first. Recovered text requires explicit confirmation
 before replacing TXT. External changes block saving. Existing exports cannot be
-overwritten by this preview. Do not run two editors on one project at once.
+overwritten by this preview. Rust desktop instances now use an exclusive SQLite writer lock. The legacy GUI and TUI do not participate, so do not run them on the same project concurrently. Unsaved close offers TXT save, journal-only exit, or cancel.
 
 ## Release gates (not yet verified)
 
@@ -28,10 +28,8 @@ overwritten by this preview. Do not run two editors on one project at once.
   positions, layout, F6 focus, shortcuts, clipboard and export contents.
 - Restore inline formatting, object-registration shortcut, mention navigation,
   deletion insertion and full keyboard parity with the legacy native GUIs.
-- Compare and migrate legacy SQLite metadata, aliases and revision records
-  without modifying the old tables. Current preview uses the Rust journal tables.
-- Add single-writer locking and explicit close/save handling, then test
-  crash recovery, concurrent changes and large manuscripts.
+- Native Swift/Win32 titles and active objects are imported once into Rust tables; native revision records are read separately and never inserted into replay snapshots. Validate with real project copies, alias edge cases, and any other legacy schema.
+- Single-writer locking and explicit close/save handling are implemented; test crash recovery, concurrent legacy-editor changes and large manuscripts.
 - Compare screenshots and behavior against the prior native desktop releases.
 - Package a macOS app bundle and Windows executable; switch release CI only
   after all of the above pass. Keep the old GUI and TUI as rollback paths.
