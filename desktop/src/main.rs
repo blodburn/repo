@@ -57,7 +57,7 @@ fn table_has(db: &rusqlite::Connection, table: &str, required: &[&str]) -> Resul
     let mut stmt = db.prepare(&format!("PRAGMA table_info({table})")).map_err(|e| e.to_string())?;
     let rows = stmt.query_map([], |row| row.get::<_, String>(1)).map_err(|e| e.to_string())?;
     let names = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
-    Ok(required.iter().all(|name| names.iter().any(|n| n == name)))
+    Ok(required.iter().all(|name| names.iter().any(|n| n.as_str() == *name)))
 }
 
 fn import_legacy_metadata(path: &Path) -> Result<(), String> {
