@@ -53,6 +53,54 @@ fn manuscript_layout(text: &str, font: egui::FontId, default: Color32, dark: boo
     job
 }
 
+// egui 0.31's TextEdit applies preedit to the supplied buffer. The working
+// manuscript is durable, so feed it only the native IME's committed text.
+// The platform's candidate window stays anchored by TextEdit's IME output;
+// the current prediction is rendered separately, outside the edit journal.
+#[derive(Default)]
+struct ManuscriptIme {
+    preedit: String,
+}
+
+impl ManuscriptIme {
+    fn filter(&mut self, events: &mut Vec<egui::Event>, owns_focus: bool) -> bool {
+        use egui::{Event, ImeEvent};
+        if !owns_focus {
+            self.preedit.clear();
+            return false;
+        }
+
+        // A key may be delivered before the IME event that settles its
+        // composition (e.g. Return selects a candidate, not a newline).
+        let composing_frame = !self.preedit.is_empty() || events.iter().any(|event| {
+            matches!(event, Event::Ime(ImeEvent::Preedit(text) | ImeEvent::Commit(text))
+                if !text.is_empty())
+        });
+        let mut output = Vec::with_capacity(events.len());
+        for event in events.drain(..) {
+            match event {
+                Event::Ime(ImeEvent::Enabled) => {}
+                Event::Ime(ImeEvent::Disabled) => self.preedit.clear(),
+                Event::Ime(ImeEvent::Preedit(text)) => self.preedit = text,
+                Event::Ime(ImeEvent::Commit(text)) => {
+                    self.preedit.clear();
+                    if !text.is_empty() {
+                        output.push(Event::Text(text));
+                    }
+                }
+                Event::Key { key, modifiers, .. } if composing_frame &&
+                    (modifiers.command || matches!(key,
+                        Key::Enter | Key::Escape | Key::Tab | Key::Backspace | Key::Delete |
+                        Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight |
+                        Key::Home | Key::End | Key::PageUp | Key::PageDown | Key::F6)) => {}
+                other => output.push(other),
+            }
+        }
+        *events = output;
+        composing_frame
+    }
+}
+
 fn char_to_byte(text: &str, index: usize) -> usize {
     text.char_indices().nth(index).map(|(i, _)| i).unwrap_or(text.len())
 }
@@ -287,6 +335,7 @@ struct Desktop {
     selection: (usize, usize),
     pending_selection: Option<(usize, usize)>,
     history_restore: Option<HistoryItem>,
+    manuscript_ime: ManuscriptIme,
 }
 
 impl Desktop {
@@ -309,6 +358,7 @@ impl Desktop {
                     self.preview = false;
                     self.pane = 1;
                     self.selection = (0, 0);
+                    self.manuscript_ime = ManuscriptIme::default();
                     self.pending_selection = Some((0, 0));
                 }
                 Err(e) => self.status = e,
@@ -412,27 +462,31 @@ impl eframe::App for Desktop {
         let editor_id = egui::Id::new("manuscript");
         let index_id = egui::Id::new("object-filter");
         let detail_id = egui::Id::new("details-focus");
-        let shortcut = |key| ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, key));
-        if shortcut(Key::N) { self.open(true); }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::O)) { self.register_selection(); }
-        else if shortcut(Key::O) { self.open(false); }
-        if shortcut(Key::S) { self.save(); }
-        if shortcut(Key::Z) { self.undo(false); }
-        if shortcut(Key::U) { self.undo(true); }
-        if shortcut(Key::G) { self.navigate_object(); }
-        if shortcut(Key::T) { self.title_dialog = self.project.as_ref().map(|p| p.title.clone()); }
-        let shifted = Modifiers::COMMAND | Modifiers::SHIFT;
-        if ctx.input_mut(|i| i.consume_key(shifted, Key::P)) { self.preview = !self.preview; }
-        if ctx.input_mut(|i| i.consume_key(shifted, Key::H)) { self.show_history(); }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1)) { self.help = !self.help; }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F6)) {
-            self.pane = (self.pane + 1) % 3;
-            ctx.memory_mut(|m| m.request_focus([index_id, editor_id, detail_id][self.pane]));
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-            self.help = false; self.history = None; self.history_restore = None; self.preview = false;
-            self.title_dialog = None; self.confirm_save = false; self.confirm_close = false; self.pane = 1;
-            ctx.memory_mut(|m| m.request_focus(editor_id));
+        let owns_focus = ctx.memory(|m| m.has_focus(editor_id)) && ctx.input(|i| i.focused);
+        let composing = ctx.input_mut(|input| self.manuscript_ime.filter(&mut input.events, owns_focus));
+        if !composing {
+            let shortcut = |key| ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, key));
+            if shortcut(Key::N) { self.open(true); }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::O)) { self.register_selection(); }
+            else if shortcut(Key::O) { self.open(false); }
+            if shortcut(Key::S) { self.save(); }
+            if shortcut(Key::Z) { self.undo(false); }
+            if shortcut(Key::U) { self.undo(true); }
+            if shortcut(Key::G) { self.navigate_object(); }
+            if shortcut(Key::T) { self.title_dialog = self.project.as_ref().map(|p| p.title.clone()); }
+            let shifted = Modifiers::COMMAND | Modifiers::SHIFT;
+            if ctx.input_mut(|i| i.consume_key(shifted, Key::P)) { self.preview = !self.preview; }
+            if ctx.input_mut(|i| i.consume_key(shifted, Key::H)) { self.show_history(); }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1)) { self.help = !self.help; }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F6)) {
+                self.pane = (self.pane + 1) % 3;
+                ctx.memory_mut(|m| m.request_focus([index_id, editor_id, detail_id][self.pane]));
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                self.help = false; self.history = None; self.history_restore = None; self.preview = false;
+                self.title_dialog = None; self.confirm_save = false; self.confirm_close = false; self.pane = 1;
+                ctx.memory_mut(|m| m.request_focus(editor_id));
+            }
         }
 
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
@@ -461,7 +515,11 @@ impl eframe::App for Desktop {
             });
         });
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.label(&self.status);
+            if self.manuscript_ime.preedit.is_empty() {
+                ui.label(&self.status);
+            } else {
+                ui.label(RichText::new(format!("한글 조합 중: {}", self.manuscript_ime.preedit)).weak());
+            }
             if let Some(p) = &self.project {
                 ui.label(format!("{} · {}자 · {}", p.layout.root.display(),
                     p.buffer.text.chars().count(), if p.dirty() { "TXT 미저장" } else { "저장됨" }));
@@ -557,6 +615,9 @@ impl eframe::App for Desktop {
                 }).inner;
                 if let Some(range) = output.cursor_range {
                     self.selection = (range.primary.ccursor.index, range.secondary.ccursor.index);
+                }
+                if output.response.lost_focus() {
+                    self.manuscript_ime.preedit.clear();
                 }
                 if output.response.changed() {
                     self.status = match p.edit(&text) {
@@ -725,6 +786,92 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_ime_filters_predictions_and_only_applies_commit() {
+        use egui::{Event, ImeEvent};
+        let mut ime = ManuscriptIme::default();
+        let mut preedit = vec![Event::Ime(ImeEvent::Enabled),
+            Event::Ime(ImeEvent::Preedit("ㅎ".into()))];
+        assert!(ime.filter(&mut preedit, true));
+        assert!(preedit.is_empty());
+        assert_eq!(ime.preedit, "ㅎ");
+
+        let mut commit = vec![Event::Key {
+            key: Key::Enter, physical_key: Some(Key::Enter),
+            pressed: true, repeat: false, modifiers: Modifiers::NONE,
+        }, Event::Ime(ImeEvent::Disabled), Event::Ime(ImeEvent::Commit("한".into())),
+            Event::Ime(ImeEvent::Enabled), Event::Ime(ImeEvent::Preedit("ㄱ".into()))];
+        assert!(ime.filter(&mut commit, true));
+        assert_eq!(commit, vec![Event::Text("한".into())]);
+        assert_eq!(ime.preedit, "ㄱ");
+
+        let mut cancel = vec![Event::Ime(ImeEvent::Disabled)];
+        assert!(ime.filter(&mut cancel, true));
+        assert!(cancel.is_empty());
+        assert!(ime.preedit.is_empty());
+    }
+
+    #[test]
+    fn native_ime_does_not_steal_events_from_other_fields() {
+        use egui::{Event, ImeEvent};
+        let mut ime = ManuscriptIme { preedit: "ㅎ".into() };
+        let mut input = vec![Event::Ime(ImeEvent::Commit("한".into()))];
+        assert!(!ime.filter(&mut input, false));
+        assert_eq!(input, vec![Event::Ime(ImeEvent::Commit("한".into()))]);
+        assert!(ime.preedit.is_empty());
+    }
+
+    #[test]
+    fn manuscript_widget_journals_commit_but_not_cancelled_preedit() {
+        use egui::{Event, ImeEvent};
+        let root = std::env::temp_dir().join(format!("repo-ime-test-{}-{}",
+            std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&root).unwrap();
+        let mut project = Project::open(&root, true).unwrap();
+        project.edit("😀나무가 있다").unwrap();
+        project.save().unwrap();
+
+        let ctx = egui::Context::default();
+        let editor_id = egui::Id::new("ime-regression-manuscript");
+        let mut ime = ManuscriptIme::default();
+        let mut frame = |events, select: bool| {
+            let input = egui::RawInput { events, focused: true, ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                if select {
+                    let mut state = TextEdit::load_state(ctx, editor_id).unwrap_or_default();
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(1), egui::text::CCursor::new(3))));
+                    state.store(ctx, editor_id);
+                    ctx.memory_mut(|m| m.request_focus(editor_id));
+                }
+                ctx.input_mut(|input| ime.filter(&mut input.events, true));
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut text = project.buffer.text.clone();
+                    if TextEdit::multiline(&mut text).id(editor_id).show(ui).response.changed() {
+                        project.edit(&text).unwrap();
+                    }
+                });
+            });
+            project.buffer.text.clone()
+        };
+        assert_eq!(frame(vec![], true), "😀나무가 있다");
+        assert_eq!(frame(vec![Event::Ime(ImeEvent::Preedit("ㅎ".into()))], false), "😀나무가 있다");
+        assert_eq!(frame(vec![Event::Ime(ImeEvent::Disabled)], false), "😀나무가 있다");
+        assert_eq!(frame(vec![Event::Ime(ImeEvent::Preedit("하".into()))], false), "😀나무가 있다");
+        assert_eq!(frame(vec![Event::Ime(ImeEvent::Commit("한글".into()))], false), "😀한글가 있다");
+        assert_eq!(frame(vec![Event::Ime(ImeEvent::Preedit("ㄱ".into()))], false), "😀한글가 있다");
+        drop(frame);
+        project.undo().unwrap();
+        assert_eq!(project.buffer.text, "😀나무가 있다");
+        project.redo().unwrap();
+        assert_eq!(project.buffer.text, "😀한글가 있다");
+        drop(project);
+        let recovered = Project::open(&root, false).unwrap();
+        assert_eq!(recovered.buffer.text, "😀한글가 있다");
+        drop(recovered);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn inline_layout_preserves_raw_unicode_and_line_endings() {
         let raw = "# 장면\r\n@@ 대사 @@\n## 지문 ##\n₩₩ 설명 ₩₩\n// 메모\n😀철수";

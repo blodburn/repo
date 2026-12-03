@@ -8,9 +8,9 @@ root Cargo.lock are deliberately unchanged.
 ## Run from a checkout
 
 ```sh
-cargo run --manifest-path desktop/Cargo.toml
-cargo test --manifest-path desktop/Cargo.toml
-cargo build --release --manifest-path desktop/Cargo.toml
+cargo run --locked --manifest-path desktop/Cargo.toml
+cargo test --locked --manifest-path desktop/Cargo.toml
+cargo build --release --locked --manifest-path desktop/Cargo.toml
 ```
 
 Use a copy of an existing project for the first test. Select a project folder.
@@ -20,10 +20,21 @@ TXT; edits are journaled first. Recovered text requires explicit confirmation
 before replacing TXT. External changes block saving. Existing exports cannot be
 overwritten by this preview. Rust desktop instances now use an exclusive SQLite writer lock. The legacy GUI and TUI do not participate, so do not run them on the same project concurrently. Unsaved close offers TXT save, journal-only exit, or cancel.
 
+## Korean IME acceptance (Windows x64 and macOS ARM64)
+
+Use the OS Korean keyboard with a disposable project. Type Korean next to an
+emoji, then select existing Korean text and start composing over it. Cancel
+composition: the selection's original text must remain after reopening the
+project. Repeat and commit using the native candidate UI: the committed text
+must appear exactly once inside the selection without an added newline.
+Undo should remove one committed edit, not individual predictions. Confirm
+save, copy/paste and shortcuts still work after the IME session. A widget and
+SQLite regression covers synthetic commit and cancellation; only a native
+IME run can verify candidate placement and OS keyboard delivery.
+
 ## Release gates (not yet verified)
 
-- Build and test on Windows x64 and macOS ARM64. Generate and commit the desktop
-  Cargo.lock after dependency resolution; repeat with --locked.
+- Build and test the locked GUI on Windows x64 and macOS ARM64.
 - Validate Korean IME composition, installed-font glyphs, cursor and selection
   positions, layout, F6 focus, shortcuts, clipboard and export contents.
 - Restore inline formatting, object-registration shortcut, mention navigation,
@@ -34,5 +45,5 @@ overwritten by this preview. Rust desktop instances now use an exclusive SQLite 
 - Package a macOS app bundle and Windows executable; switch release CI only
   after all of the above pass. Keep the old GUI and TUI as rollback paths.
 
-This is a first-stage source change, not a tested release or a claim of full
+This is a preview, not a tested release or a claim of full
 feature parity. No release artifacts are replaced by this change.

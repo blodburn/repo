@@ -3,6 +3,8 @@ on:
   push:
     branches: [feature/rust-desktop-restore]
     paths: ['desktop/**', 'core/**', 'rust/src/**', '.github/workflows/rust-desktop-ci.yml']
+  pull_request:
+    paths: ['desktop/**', 'core/**', 'rust/src/**', '.github/workflows/rust-desktop-ci.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -23,7 +25,7 @@ jobs:
       - name: Test engine and terminal regressions
         run: cargo +stable test --workspace --locked
       - name: Test desktop preview
-        run: cargo +stable test --manifest-path desktop/Cargo.toml
+        run: cargo +stable test --locked --manifest-path desktop/Cargo.toml
       - name: Build desktop preview
         run: cargo +stable build --release --locked --manifest-path desktop/Cargo.toml
       - name: Package macOS application
@@ -71,12 +73,6 @@ jobs:
             dist/*.zip
             dist/*.exe
             dist/*.sha256
-          if-no-files-found: error
-      - name: Upload resolved dependency lockfile
-        uses: actions/upload-artifact@v4
-        with:
-          name: repo-desktop-lockfile-${{ matrix.os }}
-          path: desktop/Cargo.lock
           if-no-files-found: error
   pdf-render:
     runs-on: ubuntu-latest
