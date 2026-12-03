@@ -125,7 +125,8 @@ jobs:
       - name: Install virtual display and PDF validators
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb xauth libgl1-mesa-dri fonts-noto-cjk poppler-utils poppler-data
+          sudo apt-get install -y xvfb xauth libgl1-mesa-dri libxkbcommon-x11-0 fonts-noto-cjk poppler-utils poppler-data
+          python3 -c 'import ctypes; ctypes.CDLL("libxkbcommon-x11.so.0")'
       - name: Build native smoke-enabled GUI
         run: cargo build --locked --manifest-path desktop/Cargo.toml --features gui-smoke
       - name: Launch application and validate saved project and GUI exports
