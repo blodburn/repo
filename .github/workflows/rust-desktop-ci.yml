@@ -117,3 +117,21 @@ jobs:
           name: repo-korean-pdf-render-check
           path: dist/pdf-check/
           if-no-files-found: error
+  gui-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install virtual display and PDF validators
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth libgl1-mesa-dri fonts-noto-cjk poppler-utils poppler-data
+      - name: Build native smoke-enabled GUI
+        run: cargo build --locked --manifest-path desktop/Cargo.toml --features gui-smoke
+      - name: Launch application and validate saved project and GUI exports
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          timeout 60s xvfb-run -a desktop/target/debug/repo-desktop --gui-smoke dist/gui-smoke
+          python3 desktop/scripts/check_gui_smoke.py dist/gui-smoke

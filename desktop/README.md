@@ -20,6 +20,23 @@ TXT; edits are journaled first. Recovered text requires explicit confirmation
 before replacing TXT. External changes block saving. Existing exports cannot be
 overwritten by this preview. Rust desktop instances now use an exclusive SQLite writer lock. The legacy GUI and TUI do not participate, so do not run them on the same project concurrently. Unsaved close offers TXT save, journal-only exit, or cancel.
 
+## Native GUI smoke in Linux CI
+
+The smoke build opens the real eframe window on an X11 virtual display. It
+creates a disposable legacy-schema project, sends synthetic IME events to the
+editor widget, saves with the same shortcut, exports through the GUI command
+path, and reopens the saved project. It does not automate native file pickers
+or an operating system keyboard layout.
+
+```sh
+cargo build --locked --manifest-path desktop/Cargo.toml --features gui-smoke
+xvfb-run -a desktop/target/debug/repo-desktop --gui-smoke /tmp/repo-new-smoke-project
+python3 desktop/scripts/check_gui_smoke.py /tmp/repo-new-smoke-project
+```
+
+The destination must not exist. The verification needs Poppler
+(`pdfinfo` and `pdftotext`).
+
 ## Korean IME acceptance (Windows x64 and macOS ARM64)
 
 Use the OS Korean keyboard with a disposable project. Type Korean next to an

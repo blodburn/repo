@@ -13,6 +13,8 @@ mod export_hwpx;
 mod export_pdf;
 #[path = "../../rust/src/zip_writer.rs"]
 mod zip_writer;
+#[cfg(feature = "gui-smoke")]
+mod smoke;
 
 use std::{fs, io::Write, path::{Path, PathBuf}};
 use eframe::egui::{self, Color32, Key, Modifiers, RichText, TextEdit};
@@ -345,25 +347,31 @@ impl Desktop {
             return;
         }
         if let Some(root) = rfd::FileDialog::new().pick_folder() {
-            match Project::open(&root, create) {
-                Ok(project) => {
-                    self.status = if project.recovery {
-                        "SQLite 복구본과 TXT가 다릅니다. TXT 백업 완료. 확인 후 저장하세요.".into()
-                    } else { "작품 열기 완료".into() };
-                    self.project = Some(project);
-                    self.selected = None;
-                    self.filter.clear();
-                    self.history = None;
-                    self.history_restore = None;
-                    self.preview = false;
-                    self.pane = 1;
-                    self.selection = (0, 0);
-                    self.manuscript_ime = ManuscriptIme::default();
-                    self.pending_selection = Some((0, 0));
-                }
-                Err(e) => self.status = e,
+            if let Err(error) = self.open_path(&root, create) {
+                self.status = error;
             }
         }
+    }
+
+    fn open_path(&mut self, root: &Path, create: bool) -> Result<(), String> {
+        if self.project.as_ref().is_some_and(Project::dirty) {
+            return Err("현재 원고를 먼저 저장하세요.".into());
+        }
+        let project = Project::open(root, create)?;
+        self.status = if project.recovery {
+            "SQLite 복구본과 TXT가 다릅니다. TXT 백업 완료. 확인 후 저장하세요.".into()
+        } else { "작품 열기 완료".into() };
+        self.project = Some(project);
+        self.selected = None;
+        self.filter.clear();
+        self.history = None;
+        self.history_restore = None;
+        self.preview = false;
+        self.pane = 1;
+        self.selection = (0, 0);
+        self.manuscript_ime = ManuscriptIme::default();
+        self.pending_selection = Some((0, 0));
+        Ok(())
     }
 
     fn report(&mut self, result: Result<(), String>, success: &str) {
@@ -442,14 +450,20 @@ impl Desktop {
     }
 
     fn export(&mut self, format: &str) {
-        if let Some(project) = &self.project {
+        if self.project.is_some() {
             if let Some(path) = rfd::FileDialog::new().add_filter(format, &[format])
                 .set_file_name(format!("작품.{format}")).save_file() {
-                let result = project.export(format, &path);
+                let result = self.export_path(format, &path);
                 self.report(result, "내보내기 완료");
             }
         }
     }
+
+    fn export_path(&self, format: &str, path: &Path) -> Result<(), String> {
+        self.project.as_ref().ok_or_else(|| "열린 작품이 없습니다.".to_owned())?
+            .export(format, path)
+    }
+
 }
 
 impl eframe::App for Desktop {
@@ -772,6 +786,11 @@ fn install_korean_font(ctx: &egui::Context) {
 }
 
 fn main() -> eframe::Result<()> {
+    #[cfg(feature = "gui-smoke")]
+    if let Some(directory) = smoke::argument() {
+        return smoke::run(&directory);
+    }
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1200.0, 800.0])
             .with_min_inner_size([800.0, 480.0]),
