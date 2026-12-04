@@ -1,0 +1,7 @@
+[alias]
+# Keep the terminal editor's existing `cargo run` entry point for rollback.
+# Run these commands from the repository root.
+desktop = ["run", "--locked", "--manifest-path", "desktop/Cargo.toml"]
+desktop-test = ["test", "--locked", "--manifest-path", "desktop/Cargo.toml"]
+desktop-build = ["build", "--release", "--locked", "--manifest-path", "desktop/Cargo.toml"]
+desktop-smoke-build = ["build", "--locked", "--manifest-path", "desktop/Cargo.toml", "--features", "gui-smoke"]

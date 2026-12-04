@@ -1,0 +1,138 @@
+name: Rust desktop preview CI
+on:
+  push:
+    branches: [feature/rust-desktop-restore]
+    paths: ['desktop/**', 'core/**', 'rust/src/**', '.cargo/config.toml', '.github/workflows/rust-desktop-ci.yml']
+  pull_request:
+    paths: ['desktop/**', 'core/**', 'rust/src/**', '.cargo/config.toml', '.github/workflows/rust-desktop-ci.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: rust-desktop-preview-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: rustup update stable
+      - name: Test engine and terminal regressions
+        run: cargo +stable test --workspace --locked
+      - name: Test desktop preview
+        run: cargo +stable desktop-test
+      - name: Build desktop preview
+        run: cargo +stable desktop-build
+      - name: Package macOS application
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/repo.app/Contents/MacOS
+          cp desktop/target/release/repo-desktop dist/repo.app/Contents/MacOS/repo
+          chmod +x dist/repo.app/Contents/MacOS/repo
+          cat > dist/repo.app/Contents/Info.plist <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key><string>repo</string>
+            <key>CFBundleIdentifier</key><string>com.blodburn.repo.desktop.preview</string>
+            <key>CFBundleName</key><string>repo</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>0.4.2</string>
+            <key>CFBundleVersion</key><string>1</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          plutil -lint dist/repo.app/Contents/Info.plist
+          file dist/repo.app/Contents/MacOS/repo
+          codesign --force --sign - --timestamp=none dist/repo.app
+          codesign --verify --strict dist/repo.app
+          ditto -c -k --sequesterRsrc --keepParent dist/repo.app dist/repo-Rust-GUI-macOS.zip
+          (cd dist && shasum -a 256 repo-Rust-GUI-macOS.zip > repo-Rust-GUI-macOS.zip.sha256)
+      - name: Package Windows application
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item desktop/target/release/repo-desktop.exe dist/repo-Rust-GUI-Windows-x64.exe
+          $hash = (Get-FileHash dist/repo-Rust-GUI-Windows-x64.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  repo-Rust-GUI-Windows-x64.exe" | Set-Content -Encoding ascii dist/repo-Rust-GUI-Windows-x64.exe.sha256
+      - name: Upload preview (not a release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: repo-desktop-preview-${{ matrix.os }}
+          path: |
+            dist/*.zip
+            dist/*.exe
+            dist/*.sha256
+          if-no-files-found: error
+  pdf-render:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install PDF renderer and Korean fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y poppler-utils poppler-data fonts-nanum
+      - name: Generate Korean multi-page manuscript and validate extracted text
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/pdf-check
+          python3 - <<'PY'
+          from pathlib import Path
+          text = '\n'.join(f'행 {i:03d} 한글 원고' for i in range(1, 91))
+          Path('dist/pdf-check/manuscript.txt').write_text(text + '\n// 비밀메모', encoding='utf-8')
+          PY
+          cargo run --locked -- --export pdf dist/pdf-check/manuscript.txt dist/pdf-check/manuscript.pdf
+          pdfinfo dist/pdf-check/manuscript.pdf > dist/pdf-check/info.txt
+          pdftotext -layout dist/pdf-check/manuscript.pdf dist/pdf-check/extracted.txt
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          root = Path('dist/pdf-check')
+          info = (root / 'info.txt').read_text()
+          pages = int(re.search(r'^Pages:\s+(\d+)', info, re.M).group(1))
+          assert pages == 3, info
+          text = re.sub(r'\s+', '', (root / 'extracted.txt').read_text())
+          for i in range(1, 91):
+              assert f'행{i:03d}한글원고' in text, i
+          assert '비밀메모' not in text
+          print('PASS: 3 pages, all 90 Korean lines, note excluded')
+          PY
+          pdftoppm -r 120 -png dist/pdf-check/manuscript.pdf dist/pdf-check/page
+          test -s dist/pdf-check/page-1.png
+          test -s dist/pdf-check/page-3.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: repo-korean-pdf-render-check
+          path: dist/pdf-check/
+          if-no-files-found: error
+  gui-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install virtual display and PDF validators
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth libgl1-mesa-dri libxkbcommon-x11-0 fonts-noto-cjk poppler-utils poppler-data
+          python3 -c 'import ctypes; ctypes.CDLL("libxkbcommon-x11.so.0")'
+      - name: Build native smoke-enabled GUI
+        run: cargo desktop-smoke-build
+      - name: Launch application and validate saved project and GUI exports
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          timeout 60s xvfb-run -a desktop/target/debug/repo-desktop --gui-smoke dist/gui-smoke
+          python3 desktop/scripts/check_gui_smoke.py dist/gui-smoke

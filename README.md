@@ -2,7 +2,21 @@
 
 A lightweight, keyboard-first desktop editor for screenplays, novels, and scenario writing.
 
-## Stack
+## Rust desktop GUI (migration branch)
+
+The graphical application uses Rust with egui/eframe on this branch. Open the GUI from the repository root:
+
+```sh
+cargo desktop
+cargo desktop-test
+cargo desktop-build
+```
+
+Use a **copy** of an existing project when trying the Rust GUI. The desktop app takes its own write lock, but the original Swift/Win32 or terminal editors do not participate in that lock. Do not edit the same project with both programs at once. See [desktop/README.md](desktop/README.md) for shortcuts, compatibility, and the remaining cutover gates.
+
+GitHub Actions attaches preview packages for Windows x64 and macOS (runner architecture, ad-hoc signing only). These are **not** published GitHub Releases. The distributed Swift/AppKit and Win32 executables remain available unchanged until the release cutover. Plain `cargo run -- [project_dir]` still starts the terminal editor; use `cargo desktop` for the window.
+
+## Released desktop stack (legacy)
 
 - Rust 2021 — `core/` shared engine (`repo-core`) and the optional terminal build in `rust/`
 - Swift / AppKit — macOS application (`swift/`, ships as `repo.app`)

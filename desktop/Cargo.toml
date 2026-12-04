@@ -1,0 +1,18 @@
+[package]
+name = "repo-desktop"
+version = "0.4.2"
+edition = "2021"
+publish = false
+
+# Isolate the experimental GUI from the existing locked TUI/GUI release build.
+[workspace]
+
+[features]
+gui-smoke = []
+
+[dependencies]
+repo-core = { path = "../core" }
+eframe = { version = "=0.31.1", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+rfd = "0.15"
+rusqlite = { version = "0.32.1", features = ["bundled"] }
+unicode-segmentation = "1.12.0"
