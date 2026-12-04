@@ -8,9 +8,9 @@ root Cargo.lock are deliberately unchanged.
 ## Run from a checkout
 
 ```sh
-cargo run --locked --manifest-path desktop/Cargo.toml
-cargo test --locked --manifest-path desktop/Cargo.toml
-cargo build --release --locked --manifest-path desktop/Cargo.toml
+cargo desktop
+cargo desktop-test
+cargo desktop-build
 ```
 
 Use a copy of an existing project for the first test. Select a project folder.
@@ -29,7 +29,7 @@ path, and reopens the saved project. It does not automate native file pickers
 or an operating system keyboard layout.
 
 ```sh
-cargo build --locked --manifest-path desktop/Cargo.toml --features gui-smoke
+cargo desktop-smoke-build
 xvfb-run -a desktop/target/debug/repo-desktop --gui-smoke /tmp/repo-new-smoke-project
 python3 desktop/scripts/check_gui_smoke.py /tmp/repo-new-smoke-project
 ```
@@ -49,18 +49,9 @@ save, copy/paste and shortcuts still work after the IME session. A widget and
 SQLite regression covers synthetic commit and cancellation; only a native
 IME run can verify candidate placement and OS keyboard delivery.
 
-## Release gates (not yet verified)
+## Verified preview and remaining cutover gates
 
-- Build and test the locked GUI on Windows x64 and macOS ARM64.
-- Validate Korean IME composition, installed-font glyphs, cursor and selection
-  positions, layout, F6 focus, shortcuts, clipboard and export contents.
-- Restore inline formatting, object-registration shortcut, mention navigation,
-  deletion insertion and full keyboard parity with the legacy native GUIs.
-- Native Swift/Win32 titles and active objects are imported once into Rust tables; native revision records are read separately and never inserted into replay snapshots. Validate with real project copies, alias edge cases, and any other legacy schema.
-- Single-writer locking and explicit close/save handling are implemented; test crash recovery, concurrent legacy-editor changes and large manuscripts.
-- Compare screenshots and behavior against the prior native desktop releases.
-- Package a macOS app bundle and Windows executable; switch release CI only
-  after all of the above pass. Keep the old GUI and TUI as rollback paths.
-
-This is a preview, not a tested release or a claim of full
-feature parity. No release artifacts are replaced by this change.
+- Windows x64 and macOS GitHub Actions test the locked desktop crate, build release binaries, and upload preview EXE / app bundle plus SHA-256 checksums. macOS uses ad-hoc signing, not notarization. The macOS bundle contains the runner architecture, not a universal binary.
+- Linux CI opens the actual eframe window with a disposable legacy-schema project and verifies synthetic Korean IME, save/reopen, and DOCX/HWPX/PDF/TXT exports. The separate PDF regression checks all 90 Korean lines across three pages and excludes author notes.
+- The Rust UI includes inline manuscript styling, object-registration shortcuts, mention navigation, deleted-text recovery, and write locking. Full legacy parity and real project copies still need an acceptance pass, especially native OS Korean IME, clipboard and picker behavior, aliases, crash recovery and large manuscripts.
+- The existing GitHub release workflow is unchanged. Do not replace the native release artifacts until the Windows and macOS acceptance checks pass and distribution architecture/signing requirements are agreed.
