@@ -331,6 +331,7 @@ struct Desktop {
     help: bool,
     pane: usize,
     title_dialog: Option<String>,
+    project_session: u64,
     confirm_save: bool,
     confirm_close: bool,
     allow_close: bool,
@@ -366,6 +367,9 @@ impl Desktop {
         self.filter.clear();
         self.history = None;
         self.history_restore = None;
+        // Pending title edits and the widget's undo buffer belong to the old project.
+        self.title_dialog = None;
+        self.project_session += 1;
         self.preview = false;
         self.pane = 1;
         self.selection = (0, 0);
@@ -464,10 +468,20 @@ impl Desktop {
             .export(format, path)
     }
 
-}
+    fn title_editor_id(&self) -> egui::Id {
+        egui::Id::new(("project-title", self.project_session))
+    }
 
-impl eframe::App for Desktop {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn apply_title(&mut self, title: &str) {
+        if let Some(project) = &mut self.project {
+            match project.journal.set_title(title) {
+                Ok(()) => project.title = title.to_owned(),
+                Err(error) => self.status = error,
+            }
+        }
+    }
+
+    fn draw(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close
             && self.project.as_ref().is_some_and(Project::dirty) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -484,10 +498,19 @@ impl eframe::App for Desktop {
             if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::O)) { self.register_selection(); }
             else if shortcut(Key::O) { self.open(false); }
             if shortcut(Key::S) { self.save(); }
-            if shortcut(Key::Z) { self.undo(false); }
-            if shortcut(Key::U) { self.undo(true); }
+            // Let egui TextEdit handle undo in the search and title fields. Only
+            // the focused manuscript owns these journal-writing shortcuts.
+            if owns_focus {
+                if shortcut(Key::Z) { self.undo(false); }
+                if shortcut(Key::U) { self.undo(true); }
+            }
             if shortcut(Key::G) { self.navigate_object(); }
-            if shortcut(Key::T) { self.title_dialog = self.project.as_ref().map(|p| p.title.clone()); }
+            if shortcut(Key::T) {
+                self.title_dialog = self.project.as_ref().map(|p| p.title.clone());
+                if self.title_dialog.is_some() {
+                    ctx.memory_mut(|m| m.request_focus(self.title_editor_id()));
+                }
+            }
             let shifted = Modifiers::COMMAND | Modifiers::SHIFT;
             if ctx.input_mut(|i| i.consume_key(shifted, Key::P)) { self.preview = !self.preview; }
             if ctx.input_mut(|i| i.consume_key(shifted, Key::H)) { self.show_history(); }
@@ -716,16 +739,11 @@ impl eframe::App for Desktop {
             let mut keep = true;
             let mut apply = false;
             egui::Window::new("작품 제목").open(&mut keep).show(ctx, |ui| {
-                ui.text_edit_singleline(&mut title);
+                ui.add(TextEdit::singleline(&mut title).id(self.title_editor_id()));
                 if ui.button("적용").clicked() { apply = true; }
             });
             if apply && !title.trim().is_empty() {
-                if let Some(p) = &mut self.project {
-                    match p.journal.set_title(title.trim()) {
-                        Ok(()) => p.title = title.trim().to_owned(),
-                        Err(e) => self.status = e,
-                    }
-                }
+                self.apply_title(title.trim());
             } else if keep { self.title_dialog = Some(title); }
         }
         if self.confirm_close {
@@ -770,6 +788,13 @@ impl eframe::App for Desktop {
     }
 }
 
+// The same UI entry is exercised by the headless egui integration tests.
+impl eframe::App for Desktop {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.draw(ctx);
+    }
+}
+
 fn install_korean_font(ctx: &egui::Context) {
     // Use the platform-installed Korean font rather than redistributing a font.
     let windows = std::env::var_os("WINDIR").map(PathBuf::from)
@@ -805,6 +830,118 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn gui_test_root(label: &str) -> PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("repo-{label}-{}-{stamp}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn gui_frame(ctx: &egui::Context, desktop: &mut Desktop, time: f64, events: Vec<egui::Event>) {
+        let input = egui::RawInput {
+            time: Some(time), events, focused: true,
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| desktop.draw(ctx));
+    }
+
+    fn command_key(key: Key, mac: bool) -> egui::Event {
+        egui::Event::Key {
+            key, physical_key: Some(key), pressed: true, repeat: false,
+            modifiers: if mac { Modifiers::COMMAND | Modifiers::MAC_CMD }
+                else { Modifiers::COMMAND | Modifiers::CTRL },
+        }
+    }
+
+    fn journal_edits(desktop: &Desktop) -> i64 {
+        let db = rusqlite::Connection::open(&desktop.project.as_ref().unwrap().layout.database).unwrap();
+        db.query_row("SELECT COUNT(*) FROM repo_edit_journal", [], |row| row.get(0)).unwrap()
+    }
+
+    #[test]
+    fn gui_title_and_search_undo_stay_local_and_do_not_write_the_manuscript_journal() {
+        for mac in [false, true] {
+            let root = gui_test_root("undo-focus");
+            let mut app = Desktop::default();
+            app.open_path(&root, true).unwrap();
+            app.apply_title("제목");
+            app.project.as_mut().unwrap().edit("원고 초안").unwrap();
+            app.project.as_mut().unwrap().edit("원고 수정").unwrap();
+            let journal_before = journal_edits(&app);
+            let ctx = egui::Context::default();
+
+            gui_frame(&ctx, &mut app, 0.0, Vec::new());
+            gui_frame(&ctx, &mut app, 1.0, vec![command_key(Key::T, mac)]);
+            assert!(ctx.memory(|m| m.has_focus(app.title_editor_id())));
+            gui_frame(&ctx, &mut app, 2.0, vec![egui::Event::Text("추가".into())]);
+            assert_ne!(app.title_dialog.as_deref(), Some("제목"));
+            gui_frame(&ctx, &mut app, 3.0, vec![command_key(Key::Z, mac)]);
+            assert_eq!(app.title_dialog.as_deref(), Some("제목"));
+            assert_eq!(journal_edits(&app), journal_before);
+            assert_eq!(app.project.as_ref().unwrap().buffer.text, "원고 수정");
+
+            app.title_dialog = None;
+            ctx.memory_mut(|m| m.request_focus(egui::Id::new("object-filter")));
+            gui_frame(&ctx, &mut app, 4.0, Vec::new());
+            gui_frame(&ctx, &mut app, 5.0, vec![egui::Event::Text("검색".into())]);
+            assert_eq!(app.filter, "검색");
+            gui_frame(&ctx, &mut app, 6.0, vec![command_key(Key::Z, mac)]);
+            assert!(app.filter.is_empty());
+            assert_eq!(journal_edits(&app), journal_before);
+            assert_eq!(app.project.as_ref().unwrap().buffer.text, "원고 수정");
+
+            ctx.memory_mut(|m| m.request_focus(egui::Id::new("manuscript")));
+            gui_frame(&ctx, &mut app, 7.0, vec![command_key(Key::Z, mac)]);
+            assert_eq!(app.project.as_ref().unwrap().buffer.text, "원고 초안");
+            assert!(journal_edits(&app) > journal_before);
+            gui_frame(&ctx, &mut app, 8.0, vec![command_key(Key::U, mac)]);
+            assert_eq!(app.project.as_ref().unwrap().buffer.text, "원고 수정");
+            drop(app);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn gui_replacing_the_project_dismisses_its_title_draft_and_writes_only_the_current_title() {
+        let first = gui_test_root("title-first");
+        let second = gui_test_root("title-second");
+        let mut app = Desktop::default();
+        app.open_path(&second, true).unwrap();
+        app.apply_title("두 번째 작품");
+        app.save_confirmed();
+        app.open_path(&first, true).unwrap();
+        app.apply_title("첫 번째 작품");
+        app.save_confirmed();
+        let ctx = egui::Context::default();
+
+        gui_frame(&ctx, &mut app, 0.0, Vec::new());
+        gui_frame(&ctx, &mut app, 1.0, vec![command_key(Key::T, false)]);
+        let old_title_id = app.title_editor_id();
+        gui_frame(&ctx, &mut app, 2.0, vec![egui::Event::Text("미저장 변경".into())]);
+        assert_ne!(app.title_dialog.as_deref(), Some("첫 번째 작품"));
+        assert!(app.open_path(&second.join("missing"), false).is_err());
+        assert!(app.title_dialog.is_some(), "A failed open keeps the current draft");
+
+        app.open_path(&second, false).unwrap();
+        assert!(app.title_dialog.is_none(), "The old Apply button must not survive a switch");
+        assert_ne!(app.title_editor_id(), old_title_id);
+        assert_eq!(app.project.as_ref().unwrap().journal.title().unwrap().as_deref(), Some("두 번째 작품"));
+        gui_frame(&ctx, &mut app, 3.0, Vec::new());
+        gui_frame(&ctx, &mut app, 4.0, vec![command_key(Key::T, false)]);
+        assert_eq!(app.title_dialog.as_deref(), Some("두 번째 작품"));
+
+        // The window's Apply action calls this same persistence path.
+        app.apply_title("새 두 번째 제목");
+        drop(app);
+        assert_eq!(Project::open(&second, false).unwrap().title, "새 두 번째 제목");
+        assert_eq!(Project::open(&first, false).unwrap().title, "첫 번째 작품");
+        fs::remove_dir_all(first).unwrap();
+        fs::remove_dir_all(second).unwrap();
+    }
+
     #[test]
     fn native_ime_filters_predictions_and_only_applies_commit() {
         use egui::{Event, ImeEvent};
