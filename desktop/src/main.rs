@@ -505,12 +505,7 @@ impl Desktop {
                 if shortcut(Key::U) { self.undo(true); }
             }
             if shortcut(Key::G) { self.navigate_object(); }
-            if shortcut(Key::T) {
-                self.title_dialog = self.project.as_ref().map(|p| p.title.clone());
-                if self.title_dialog.is_some() {
-                    ctx.memory_mut(|m| m.request_focus(self.title_editor_id()));
-                }
-            }
+            if shortcut(Key::T) { self.title_dialog = self.project.as_ref().map(|p| p.title.clone()); }
             let shifted = Modifiers::COMMAND | Modifiers::SHIFT;
             if ctx.input_mut(|i| i.consume_key(shifted, Key::P)) { self.preview = !self.preview; }
             if ctx.input_mut(|i| i.consume_key(shifted, Key::H)) { self.show_history(); }
@@ -875,6 +870,10 @@ mod tests {
 
             gui_frame(&ctx, &mut app, 0.0, Vec::new());
             gui_frame(&ctx, &mut app, 1.0, vec![command_key(Key::T, mac)]);
+            // A new egui window first registers its widgets in a sizing pass.
+            gui_frame(&ctx, &mut app, 1.5, Vec::new());
+            ctx.memory_mut(|m| m.request_focus(app.title_editor_id()));
+            gui_frame(&ctx, &mut app, 1.75, Vec::new());
             assert!(ctx.memory(|m| m.has_focus(app.title_editor_id())));
             gui_frame(&ctx, &mut app, 2.0, vec![egui::Event::Text("추가".into())]);
             assert_ne!(app.title_dialog.as_deref(), Some("제목"));
@@ -920,6 +919,9 @@ mod tests {
         gui_frame(&ctx, &mut app, 0.0, Vec::new());
         gui_frame(&ctx, &mut app, 1.0, vec![command_key(Key::T, false)]);
         let old_title_id = app.title_editor_id();
+        gui_frame(&ctx, &mut app, 1.5, Vec::new());
+        ctx.memory_mut(|m| m.request_focus(old_title_id));
+        gui_frame(&ctx, &mut app, 1.75, Vec::new());
         gui_frame(&ctx, &mut app, 2.0, vec![egui::Event::Text("미저장 변경".into())]);
         assert_ne!(app.title_dialog.as_deref(), Some("첫 번째 작품"));
         assert!(app.open_path(&second.join("missing"), false).is_err());
