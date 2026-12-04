@@ -2,9 +2,9 @@ name: Rust desktop preview CI
 on:
   push:
     branches: [feature/rust-desktop-restore]
-    paths: ['desktop/**', 'core/**', 'rust/src/**', '.github/workflows/rust-desktop-ci.yml']
+    paths: ['desktop/**', 'core/**', 'rust/src/**', '.cargo/config.toml', '.github/workflows/rust-desktop-ci.yml']
   pull_request:
-    paths: ['desktop/**', 'core/**', 'rust/src/**', '.github/workflows/rust-desktop-ci.yml']
+    paths: ['desktop/**', 'core/**', 'rust/src/**', '.cargo/config.toml', '.github/workflows/rust-desktop-ci.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -25,9 +25,9 @@ jobs:
       - name: Test engine and terminal regressions
         run: cargo +stable test --workspace --locked
       - name: Test desktop preview
-        run: cargo +stable test --locked --manifest-path desktop/Cargo.toml
+        run: cargo +stable desktop-test
       - name: Build desktop preview
-        run: cargo +stable build --release --locked --manifest-path desktop/Cargo.toml
+        run: cargo +stable desktop-build
       - name: Package macOS application
         if: runner.os == 'macOS'
         shell: bash
@@ -128,7 +128,7 @@ jobs:
           sudo apt-get install -y xvfb xauth libgl1-mesa-dri libxkbcommon-x11-0 fonts-noto-cjk poppler-utils poppler-data
           python3 -c 'import ctypes; ctypes.CDLL("libxkbcommon-x11.so.0")'
       - name: Build native smoke-enabled GUI
-        run: cargo build --locked --manifest-path desktop/Cargo.toml --features gui-smoke
+        run: cargo desktop-smoke-build
       - name: Launch application and validate saved project and GUI exports
         shell: bash
         run: |
