@@ -105,8 +105,8 @@ The visual Markdown mode uses editable visible text, not a source-edit popup.
 Select text and use the formatting toolbar; source syntax is serialized behind
 the editor. GFM-style pipe tables are grouped into bordered rows and aligned,
 editable cells. Long text and oversized table rows are fragmented at grapheme
-boundaries for A4 page flow. The top page-margin menu sets top/bottom/left/right
-independently (5–60 mm, default 20 mm). Both scenario and Markdown editing use
+boundaries for A4 page flow. The top page-margin menu offers Normal, Narrow, Moderate, Wide, and the previous 20 mm preset, with paper thumbnails. It also sets top/bottom/left/right
+independently (5–60 mm; default Normal 25.4 mm). Both scenario and Markdown editing use
 fixed A4 sheets and the configured body rectangle; printing uses those margins.
 Select an available installed system font and display size in Markdown mode.
 The font preference is for the visual editor, not a font embedded in .md or PDF.
