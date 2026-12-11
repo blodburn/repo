@@ -85,7 +85,7 @@ optional color) and uses the same row positions as the exported PDF.
 Preview font metrics can differ from the PDF viewer's Korean CID font.
 Select **PDF 저장** to create a new PDF or **PDF 저장 후 열기 / 인쇄** to
 create it and open the OS default PDF viewer. Choose the printer, range,
-and copies in that viewer. No job is sent automatically to a printer.
+and copies in that viewer. An optional **기본 프린터 전송** action requires confirmation and an explicit new PDF path. On macOS/Linux, the generated PDF is submitted through the system lp command; on Windows, the registered PDF print association handles the request. No job is sent automatically on ordinary save. The native printer selection dialog is not embedded; select a different printer in the PDF viewer.
 The PDF path must be new; existing files, including source documents, are
 never overwritten. Scenario author notes are excluded; Markdown code
 (including // comments) is retained. Basic headings and code background are
@@ -93,4 +93,4 @@ included; tables use text columns, and advanced inline formatting is limited.
 Markdown files remain independent of the scenario journal. Print and editor
 page counts may differ because print removes syntax markers and scenario
 notes and uses PDF font metrics. Embedded font and native print dialog
-support are not implemented.
+support are not implemented. An optional page range exports only the chosen pages and renumbers them from 1. Physical print submission still requires platform acceptance testing.
