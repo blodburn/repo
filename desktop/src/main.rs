@@ -661,14 +661,14 @@ impl Desktop {
                     let y=rect.top()+(row.y-row.size)*scale;
                     if row.code {
                         painter.rect_filled(egui::Rect::from_min_size(egui::pos2(x-3.0*scale,y-2.0*scale),
-                            egui::vec2((document::PAGE_WIDTH-row.x-document::MARGIN+3.0)*scale,(row.size+5.0)*scale)),0.0,Color32::from_rgb(240,242,247));
+                            egui::vec2((document::PAGE_WIDTH-row.x-plan.settings.right_pt()+3.0)*scale,(row.size+5.0)*scale)),0.0,Color32::from_rgb(240,242,247));
                     }
                     let color=Color32::from_rgb((row.color[0]*255.0) as u8,(row.color[1]*255.0) as u8,(row.color[2]*255.0) as u8);
                     painter.text(egui::pos2(x,y),egui::Align2::LEFT_TOP,&row.text,
                         egui::FontId::proportional(row.size*scale),color);
                 }
                 if plan.numbered {
-                    painter.text(egui::pos2(rect.center().x,rect.bottom()-27.0*scale),egui::Align2::CENTER_BOTTOM,
+                    painter.text(egui::pos2(rect.center().x,rect.bottom()-plan.settings.bottom_pt()/2.0*scale),egui::Align2::CENTER_BOTTOM,
                         format!("{} / {}",self.print_page+1,plan.pages.len()),egui::FontId::proportional(9.0*scale),Color32::GRAY);
                 }
             });
@@ -1169,26 +1169,45 @@ impl eframe::App for Desktop {
 }
 
 fn install_korean_font(ctx: &egui::Context) {
-    // Use the platform-installed Korean font rather than redistributing a font.
-    let windows = std::env::var_os("WINDIR").map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("C:/Windows")).join("Fonts/malgun.ttf");
-    let candidates = [windows, PathBuf::from("/System/Library/Fonts/AppleSDGothicNeo.ttc"),
-        PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")];
-    if let Some(bytes) = candidates.iter().find_map(|path| fs::read(path).ok()) {
-        let mut fonts = egui::FontDefinitions::default();
-        fonts.font_data.insert("korean-system".into(), egui::FontData::from_owned(bytes).into());
-        fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "korean-system".into());
-        fonts.families.entry(egui::FontFamily::Monospace).or_default().push("korean-system".into());
-        let mut serif=Vec::new();
-        let serif_candidates=[PathBuf::from("C:/Windows/Fonts/batang.ttc"),PathBuf::from("/System/Library/Fonts/Supplemental/Songti.ttc"),PathBuf::from("/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc")];
-        if let Some(bytes)=serif_candidates.iter().find_map(|p|fs::read(p).ok()){
-            fonts.font_data.insert("repo-serif-system".into(),egui::FontData::from_owned(bytes).into());
-            serif.push("repo-serif-system".into());
+    // Use installed system fonts. Never package or redistribute font files.
+    let win=std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(||PathBuf::from("C:/Windows")).join("Fonts");
+    let choices=[
+        ("맑은 고딕",win.join("malgun.ttf")),
+        ("바탕",win.join("batang.ttc")),
+        ("Arial",win.join("arial.ttf")),
+        ("Times New Roman",win.join("times.ttf")),
+        ("Apple SD Gothic Neo",PathBuf::from("/System/Library/Fonts/AppleSDGothicNeo.ttc")),
+        ("AppleMyungjo",PathBuf::from("/System/Library/Fonts/Supplemental/AppleMyungjo.ttf")),
+        ("Noto Sans CJK",PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")),
+        ("Noto Serif CJK",PathBuf::from("/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc")),
+    ];
+    let mut fonts=egui::FontDefinitions::default();
+    let mut loaded=Vec::new();
+    for (name,path) in choices{
+        if let Ok(bytes)=fs::read(path){
+            let id=format!("repo-face:{name}");
+            fonts.font_data.insert(id.clone(),egui::FontData::from_owned(bytes).into());
+            loaded.push((name,id));
         }
-        serif.extend(fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default());
-        fonts.families.insert(egui::FontFamily::Name("repo-serif".into()),serif);
-        ctx.set_fonts(fonts);
     }
+    if let Some((_,id))=loaded.iter().find(|(name,_)|["맑은 고딕","Apple SD Gothic Neo","Noto Sans CJK"].contains(name)){
+        fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0,id.clone());
+        fonts.families.entry(egui::FontFamily::Monospace).or_default().push(id.clone());
+    }
+    let fallback=fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default();
+    for (_,id) in loaded{
+        let mut family=vec![id.clone()];
+        family.extend(fallback.iter().filter(|f|*f!=&id).cloned());
+        fonts.families.insert(egui::FontFamily::Name(id.into()),family);
+    }
+    for path in [win.join("malgunbd.ttf"),PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc")]{
+        if let Ok(bytes)=fs::read(path){
+            fonts.font_data.insert("repo-bold".into(),egui::FontData::from_owned(bytes).into());
+            let mut family=vec!["repo-bold".to_owned()];family.extend(fallback.clone());
+            fonts.families.insert(egui::FontFamily::Name("repo-bold".into()),family);break;
+        }
+    }
+    ctx.set_fonts(fonts);
 }
 
 fn main() -> eframe::Result<()> {

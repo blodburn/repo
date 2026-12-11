@@ -8,7 +8,7 @@ use std::{fs,io::Write,path::{Path,PathBuf}};
 pub struct Options { pub numbered:bool, pub color:bool }
 impl Default for Options { fn default()->Self {Self{numbered:true,color:true}} }
 
-pub struct Plan { pub pages:Vec<Vec<PrintRow>>, pub numbered:bool }
+pub struct Plan { pub pages:Vec<Vec<PrintRow>>, pub numbered:bool, pub settings:document::PageSettings }
 
 impl Plan {
     /// One-based inclusive range. Selected PDF pages are numbered anew.
@@ -16,7 +16,7 @@ impl Plan {
         if first==0 || first>last || last>self.pages.len(){
             return Err(format!("인쇄 범위는 1~{} 페이지입니다.",self.pages.len()));
         }
-        Ok(Self{pages:self.pages[first-1..last].to_vec(),numbered:self.numbered})
+        Ok(Self{pages:self.pages[first-1..last].to_vec(),numbered:self.numbered,settings:self.settings})
     }
 }
 
@@ -80,7 +80,7 @@ impl Builder {
             self.y+=h-size;
         }
     }
-    fn finish(self)->Plan {Plan{pages:self.pages,numbered:self.options.numbered}}
+    fn finish(self)->Plan {Plan{pages:self.pages,numbered:self.options.numbered,settings:self.settings}}
 }
 
 pub fn plan(text:&str,markdown:bool,title:&str,options:Options)->Plan {
@@ -140,7 +140,7 @@ pub fn plan_with(text:&str,markdown:bool,title:&str,options:Options,settings:doc
 
 pub fn save_pdf(plan:&Plan,path:&Path)->Result<(),String> {
     if !path.extension().and_then(|s|s.to_str()).is_some_and(|s|s.eq_ignore_ascii_case("pdf")) {return Err("PDF 확장자를 사용하세요.".into());}
-    let bytes=export_pdf::generate_print_pdf(&plan.pages,plan.numbered);
+    let bytes=export_pdf::generate_print_pdf_with(&plan.pages,plan.numbered,plan.settings.right_pt(),plan.settings.bottom_pt()/2.0);
     let mut file=fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(|e|format!("새 PDF 파일 생성 실패: {e}"))?;
     if let Err(e)=file.write_all(&bytes).and_then(|_|file.sync_all()) {
         drop(file);let _=fs::remove_file(path);return Err(e.to_string());
@@ -208,6 +208,18 @@ mod tests {
         let sc=plan("# 제목\n// private\n@@ 대사 @@\n",false,"작품",Options::default());
         assert!(!sc.pages.iter().flatten().any(|r|r.text.contains("private")));
         assert!(sc.pages.iter().flatten().any(|r|r.text=="대사"));
+    }
+    #[test]
+    fn print_respects_configured_margins(){
+        let settings=document::PageSettings{top:35.0,bottom:30.0,left:40.0,right:25.0};
+        let p=plan_with(&"한글 문서\n".repeat(150),true,"",Options::default(),settings);
+        assert_eq!(p.settings,settings);
+        for row in p.pages.iter().flatten(){
+            assert!(row.x>=settings.x() && row.y>=settings.y());
+            assert!(row.x+row.size*row.text.chars().count() as f32<=document::PAGE_WIDTH-settings.right_pt()+0.01);
+            assert!(row.y<=document::PAGE_HEIGHT-settings.bottom_pt());
+        }
+        assert!(p.pages.len()>1);
     }
     #[test]
     fn selected_range_is_valid_and_does_not_change_original(){

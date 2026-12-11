@@ -175,18 +175,20 @@ fn table_rows(text:&str,blocks:&[Block])->Vec<Option<TableRow>>{
 struct Field{span:Range<usize>,prefix:Option<String>,raw_code:bool,selection:Range<usize>}
 struct Piece{block:usize,part:usize,ranges:Vec<Range<usize>>,height:f32}
 #[derive(Default)]
-pub struct State{active:Option<Field>,font:usize,size:Option<f32>,session:u64}
+pub struct State{active:Option<Field>,font:usize,face:Option<String>,size:Option<f32>,session:u64}
 impl State{
     fn font(&self,code:bool,heading:usize)->FontId{
         let size=self.size.unwrap_or(15.0)+if heading>0{(7.0-heading as f32).max(1.0)*1.7}else{0.0};
-        let family=if code||self.font==1{FontFamily::Monospace}else if self.font==2{FontFamily::Name("repo-serif".into())}else{FontFamily::Proportional};
+        let family=if code||self.font==1{FontFamily::Monospace}else if let Some(face)=&self.face{FontFamily::Name(face.clone().into())}else{FontFamily::Proportional};
         FontId::new(size,family)
     }
     fn job(&self,ui:&egui::Ui,runs:&[Run],font:&FontId,header:bool)->egui::text::LayoutJob{
         let mut job=egui::text::LayoutJob::default();
+        let bold_family=FontFamily::Name("repo-bold".into());
+        let has_bold=ui.fonts(|f|f.families().contains(&bold_family));
         for r in runs{
             let mut fmt=egui::TextFormat{font_id:font.clone(),color:ui.visuals().text_color(),..Default::default()};
-            if header||r.mark==Mark::Bold{fmt.font_id.size+=0.7;fmt.color=ui.visuals().strong_text_color();}
+            if header||r.mark==Mark::Bold{if has_bold&&font.family==FontFamily::Proportional{fmt.font_id.family=bold_family.clone();}else{fmt.font_id.size+=0.7;}fmt.color=ui.visuals().strong_text_color();}
             match &r.mark{
                 Mark::Italic=>fmt.italics=true,
                 Mark::Strike=>fmt.strikethrough=egui::Stroke::new(1.0_f32,fmt.color),
@@ -232,11 +234,16 @@ impl State{
     fn toolbar(&mut self,ui:&mut egui::Ui,text:&str)->Option<(Range<usize>,String)>{
         let mut op=None;
         let mut block_op=None;
-        let serif_available=ui.fonts(|f|f.families().contains(&FontFamily::Name("repo-serif".into())));
-        if self.font==2&&!serif_available{self.font=0;}
+        let faces=ui.fonts(|f|f.families()).into_iter().filter_map(|f|match f{FontFamily::Name(n) if n.starts_with("repo-face:")=>Some(n.to_string()),_=>None}).collect::<Vec<_>>();
+        if self.face.as_ref().is_some_and(|n|!faces.contains(n)){self.face=None;}
         ui.horizontal_wrapped(|ui|{
-            egui::ComboBox::from_id_salt("md-font").selected_text(["기본 고딕","고정폭","명조"][self.font]).show_ui(ui,|ui|{
-                ui.selectable_value(&mut self.font,0,"기본 고딕");ui.selectable_value(&mut self.font,1,"고정폭");ui.add_enabled_ui(serif_available,|ui|{ui.selectable_value(&mut self.font,2,"명조");});
+            let selected=if self.font==1{"고정폭"}else{self.face.as_deref().and_then(|n|n.strip_prefix("repo-face:")).unwrap_or("기본 고딕")};
+            egui::ComboBox::from_id_salt("md-font").selected_text(selected).show_ui(ui,|ui|{
+                if ui.selectable_label(self.font==0&&self.face.is_none(),"기본 고딕").clicked(){self.font=0;self.face=None;}
+                if ui.selectable_label(self.font==1,"고정폭").clicked(){self.font=1;self.face=None;}
+                for face in faces{
+                    if ui.selectable_label(self.face.as_deref()==Some(face.as_str()),face.strip_prefix("repo-face:").unwrap_or(&face)).clicked(){self.font=0;self.face=Some(face);}
+                }
             });
             let mut size=self.size.unwrap_or(15.0);
             if ui.add(egui::DragValue::new(&mut size).range(9.0..=28.0).suffix(" pt")).changed(){self.size=Some(size);}
@@ -279,6 +286,8 @@ impl State{
             ui.fonts(|f|f.layout_job(job).size().y.max(font.size+3.0))
         };
         if ends.len()==1{return vec![(0..0,measure(0,0))];}
+        let whole=measure(0,chars);
+        if whole<=capacity{return vec![(0..chars,whole)];}
         let mut result=Vec::new();let mut at=0;
         while at+1<ends.len(){
             let mut lo=at+1;let mut hi=ends.len()-1;let mut best=at+1;
@@ -412,6 +421,17 @@ mod tests{
         assert_eq!(serialize(&r),"**한😀글** and [문서](https://example.org) \x60x\x60");
         let r=styled(&parse("한글 문서"),0..2,Mark::Bold);
         assert_eq!(serialize(&r),"**한글** 문서");
+    }
+    #[test]
+    fn visual_layout_handles_long_cells_and_paragraphs(){
+        let text=format!("# 제목\n| 이름 | 값 |\n| --- | ---: |\n| {} | **100** |\n{}", "한글 ".repeat(1800),"문단 ".repeat(1600));
+        let ctx=egui::Context::default();
+        let mut state=State::default();
+        let _=ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1000.0,800.0))),..Default::default()},|ctx|{
+            egui::CentralPanel::default().show(ctx,|ui|{
+                assert!(state.draw(ui,&text,PageSettings{top:35.0,bottom:35.0,left:35.0,right:35.0}).is_none());
+            });
+        });
     }
     #[test]
     fn tables_group_rows_and_retain_escaped_pipes(){
