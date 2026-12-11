@@ -95,6 +95,7 @@ pub fn pages(text: &str, markdown: bool) -> Vec<Range<usize>> {
             result.push(page_start..b.range.start); page_start = b.range.start; used = 0;
         }
         for (i,g) in s.grapheme_indices(true) {
+            if g.contains('\n') || g == "\r" { continue; }
             let w = width(g);
             if col > 0 && col + w > COLS {
                 rows += 1; col = 0;
@@ -207,6 +208,7 @@ fn code_layout(ui: &egui::Ui, line: &str, lang: &str) -> egui::text::LayoutJob {
 
 pub fn render_block(ui: &mut egui::Ui, raw: &str, kind: &Kind) -> bool {
     let line = raw.trim_end_matches(['\r','\n']);
+    let line = line.strip_prefix('\u{feff}').unwrap_or(line);
     let sense = egui::Sense::click();
     match kind {
         Kind::Blank => ui.add(egui::Label::new(" ").sense(sense)).clicked(),
@@ -243,6 +245,41 @@ pub fn render_block(ui: &mut egui::Ui, raw: &str, kind: &Kind) -> bool {
         }
         Kind::Paragraph => ui.add(egui::Label::new(inline(ui,line,15.0,false,false)).sense(sense)).clicked(),
     }
+}
+
+// A file ending inside a fenced block cannot be joined without swallowing B
+// as code. The user must close the block explicitly first.
+fn has_open_fence(text:&str)->bool {
+    let mut open:Option<(char,usize)>=None;
+    for line in text.lines(){
+        if let Some((ch,n,info))=fence(line.strip_prefix('\u{feff}').unwrap_or(line)){
+            match open {
+                Some((a,b)) if a==ch && n>=b && info.is_empty()=>open=None,
+                None=>open=Some((ch,n)),
+                _=>{},
+            }
+        }
+    }
+    open.is_some()
+}
+
+fn format_line(draft:&mut String, kind:&str) {
+    let body=draft.trim_end_matches(['\r','\n']);
+    let tail=&draft[body.len()..];
+    let trimmed=body.trim_start();
+    let text=match kind {
+        "H1" | "H2" | "H3" => {
+            let plain=trimmed.trim_start_matches('#').trim_start();
+            format!("{} {plain}","#".repeat(kind[1..].parse::<usize>().unwrap_or(1)))
+        },
+        "B" =>format!("**{body}**"),
+        "I" =>format!("*{body}*"),
+        "Code" =>format!("\x60{body}\x60"),
+        "List" =>format!("- {body}"),
+        "Quote" =>format!("> {body}"),
+        _=>body.to_owned(),
+    };
+    *draft=format!("{text}{tail}");
 }
 
 pub fn append_text(a: &str, b: &str) -> String {
@@ -298,6 +335,7 @@ impl Markdown {
         let incoming = Self::open(path)?;
         if incoming.path == self.path { return Err("같은 MD 파일은 병합할 수 없습니다.".into()); }
         self.finish();
+        if has_open_fence(&self.text) { return Err("현재 MD의 코드 블록을 닫은 후 이어 붙이세요.".into()); }
         self.change(append_text(&self.text,&incoming.text));
         Ok(())
     }
@@ -347,6 +385,13 @@ impl Markdown {
                         let span = a..b;
                         if let Some((selected,draft)) = &mut self.editing {
                             if *selected == span {
+                                if !matches!(block.kind, Kind::Fence(_) | Kind::Code(_)) {
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (label,kind) in [("제목 1","H1"),("제목 2","H2"),("제목 3","H3"),("굵게","B"),("기울임","I"),("목록","List"),("인용","Quote"),("코드","Code")] {
+                                            if ui.small_button(label).clicked() { format_line(draft,kind); }
+                                        }
+                                    });
+                                }
                                 ui.add(TextEdit::multiline(draft).desired_width(f32::INFINITY).desired_rows(2));
                                 ui.horizontal(|ui| {
                                     if ui.button("적용").clicked() { finish=true; }
@@ -418,6 +463,14 @@ mod tests {
         assert_eq!(b[2].kind,Kind::Code("rust".into()));
         assert_eq!(b[3].kind,Kind::Code("rust".into()));
         assert_eq!(b[5].kind,Kind::Heading(1));
+    }
+    #[test]
+    fn formatting_preserves_line_ending_and_fences_are_detected() {
+        let mut line="본문\r\n".to_owned();
+        format_line(&mut line,"B");
+        assert_eq!(line,"**본문**\r\n");
+        assert!(has_open_fence("\x60\x60\x60rust\nfn main() {}"));
+        assert!(!has_open_fence("\x60\x60\x60rust\nfn main() {}\n\x60\x60\x60"));
     }
     #[test]
     fn append_preserves_original_and_code() {
