@@ -348,6 +348,10 @@ struct Desktop {
     print_dialog: bool,
     print_options: printing::Options,
     print_page: usize,
+    print_subset: bool,
+    print_first: usize,
+    print_last: usize,
+    print_direct_confirm: bool,
 }
 
 impl Desktop {
@@ -521,6 +525,10 @@ impl Desktop {
         if self.markdown.is_some() || self.project.is_some() {
             self.print_dialog=true;
             self.print_page=0;
+            self.print_subset=false;
+            self.print_first=1;
+            self.print_last=self.print_plan().map(|p|p.pages.len()).unwrap_or(1);
+            self.print_direct_confirm=false;
         }
     }
 
@@ -542,6 +550,18 @@ impl Desktop {
             });
             if let Some(updated)=self.print_plan(){plan=updated;}
             self.print_page=self.print_page.min(plan.pages.len()-1);
+            self.print_first=self.print_first.clamp(1,plan.pages.len());
+            self.print_last=self.print_last.clamp(self.print_first,plan.pages.len());
+            ui.horizontal_wrapped(|ui|{
+                ui.checkbox(&mut self.print_subset,"페이지 범위 지정");
+                if self.print_subset {
+                    ui.add(egui::DragValue::new(&mut self.print_first).range(1..=plan.pages.len()));
+                    self.print_last=self.print_last.max(self.print_first);
+                    ui.label("~");
+                    ui.add(egui::DragValue::new(&mut self.print_last).range(self.print_first..=plan.pages.len()));
+                    ui.label(format!("{}페이지 출력",self.print_last-self.print_first+1));
+                }
+            });
             ui.horizontal(|ui|{
                 if ui.add_enabled(self.print_page>0,egui::Button::new("이전")).clicked(){self.print_page-=1;}
                 ui.label(format!("인쇄 페이지 {} / {}",self.print_page+1,plan.pages.len()));
@@ -569,18 +589,36 @@ impl Desktop {
                 }
             });
             ui.horizontal_wrapped(|ui|{
-                if ui.button("PDF 저장").clicked(){action=Some(false);}
-                if ui.button("PDF 저장 후 열기 / 인쇄").clicked(){action=Some(true);}
+                if ui.button("PDF 저장").clicked(){action=Some(0);}
+                if ui.button("PDF 저장 후 열기 / 인쇄").clicked(){action=Some(1);}
+                if ui.button("기본 프린터 전송").clicked(){self.print_direct_confirm=true;}
             });
-            ui.small("PDF 뷰어에서 프린터와 인쇄 범위를 선택하세요. 기존 파일은 덮어쓰지 않습니다.");
+            if self.print_direct_confirm {
+                ui.separator();
+                ui.label("PDF를 저장하고 시스템 기본 인쇄 처리기로 전송합니다. 실제 종이가 출력될 수 있습니다.");
+                ui.horizontal(|ui|{
+                    if ui.button("확인 · PDF 저장 및 전송").clicked(){action=Some(2);self.print_direct_confirm=false;}
+                    if ui.button("취소").clicked(){self.print_direct_confirm=false;}
+                });
+            }
+            ui.small("다른 프린터 또는 가상 PDF 프린터는 PDF 뷰어에서 선택하세요. 범위 출력 시 페이지 번호는 1부터 다시 표시됩니다.");
         });
         self.print_dialog=keep;
-        if let Some(open)=action {
+        if let Some(action)=action {
+            let selected=if self.print_subset {
+                match plan.range(self.print_first,self.print_last) {
+                    Ok(p)=>p,Err(e)=>{self.status=e;return;}
+                }
+            }else{plan};
             let default=self.markdown.as_ref().and_then(|d|d.path.file_stem()).and_then(|s|s.to_str()).unwrap_or("작품");
             if let Some(path)=rfd::FileDialog::new().add_filter("PDF",&["pdf"]).set_file_name(format!("{default}.pdf")).save_file(){
                 let path=printing::pdf_path(path);
-                self.status=match printing::save_pdf(&plan,&path){
-                    Ok(()) if open=>match printing::open_pdf(&path){
+                self.status=match printing::save_pdf(&selected,&path){
+                    Ok(()) if action==2=>match printing::submit_print(&path){
+                        Ok(message)=>message,
+                        Err(e)=>format!("PDF 저장 완료 · 인쇄 전송 실패: {e}"),
+                    },
+                    Ok(()) if action==1=>match printing::open_pdf(&path){
                         Ok(())=>"PDF 저장 및 뷰어 열기 요청 완료 · 뷰어에서 인쇄하세요.".into(),
                         Err(e)=>format!("PDF 저장 완료 · 뷰어 열기 실패: {e}"),
                     },
