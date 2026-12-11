@@ -76,3 +76,21 @@ IME run can verify candidate placement and OS keyboard delivery.
   Word-compatible WYSIWYG editor. Pagination estimates wrapped rows; exact
   print-layout parity, full rich editing, Markdown images, nested markup,
   relative link rebasing and native IME acceptance remain to be validated.
+
+## Print / PDF
+
+Ctrl/Cmd+P or **인쇄 / PDF** opens the same print preview in either editor.
+The preview is generated from the print layout (A4, margins, page numbers,
+optional color) and uses the same row positions as the exported PDF.
+Preview font metrics can differ from the PDF viewer's Korean CID font.
+Select **PDF 저장** to create a new PDF or **PDF 저장 후 열기 / 인쇄** to
+create it and open the OS default PDF viewer. Choose the printer, range,
+and copies in that viewer. No job is sent automatically to a printer.
+The PDF path must be new; existing files, including source documents, are
+never overwritten. Scenario author notes are excluded; Markdown code
+(including // comments) is retained. Basic headings and code background are
+included; tables use text columns, and advanced inline formatting is limited.
+Markdown files remain independent of the scenario journal. Print and editor
+page counts may differ because print removes syntax markers and scenario
+notes and uses PDF font metrics. Embedded font and native print dialog
+support are not implemented.
