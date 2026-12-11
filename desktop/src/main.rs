@@ -13,6 +13,7 @@ mod export_hwpx;
 mod export_pdf;
 #[path = "../../rust/src/zip_writer.rs"]
 mod zip_writer;
+mod document;
 #[cfg(feature = "gui-smoke")]
 mod smoke;
 
@@ -339,6 +340,10 @@ struct Desktop {
     pending_selection: Option<(usize, usize)>,
     history_restore: Option<HistoryItem>,
     manuscript_ime: ManuscriptIme,
+    markdown: Option<document::Markdown>,
+    continuous: bool,
+    scenario_page: usize,
+    md_close: bool,
 }
 
 impl Desktop {
@@ -363,6 +368,7 @@ impl Desktop {
             "SQLite 복구본과 TXT가 다릅니다. TXT 백업 완료. 확인 후 저장하세요.".into()
         } else { "작품 열기 완료".into() };
         self.project = Some(project);
+        self.scenario_page = 0;
         self.selected = None;
         self.filter.clear();
         self.history = None;
@@ -399,6 +405,10 @@ impl Desktop {
     fn undo(&mut self, redo: bool) {
         if let Some(project) = &mut self.project {
             let result = if redo { project.redo() } else { project.undo() };
+            if result.is_ok() {
+                let pos = project.buffer.text[..project.buffer.cursor.min(project.buffer.text.len())].chars().count();
+                self.pending_selection = Some((pos,pos));
+            }
             self.report(result, if redo { "다시 실행" } else { "실행 취소" });
         }
     }
@@ -481,7 +491,98 @@ impl Desktop {
         }
     }
 
+    fn open_markdown_path(&mut self, path: &Path) -> Result<(), String> {
+        if self.markdown.as_ref().is_some_and(document::Markdown::dirty) {
+            return Err("현재 MD 파일을 먼저 저장하세요.".into());
+        }
+        if self.project.as_ref().is_some_and(Project::dirty) {
+            return Err("현재 시나리오를 먼저 저장하세요.".into());
+        }
+        self.markdown = Some(document::Markdown::open(path)?);
+        self.status = "Markdown 열기 완료".into();
+        self.md_close = false;
+        Ok(())
+    }
+
+    fn pick_markdown(&mut self) {
+        if let Some(path) = rfd::FileDialog::new().add_filter("Markdown", &["md","markdown"]).pick_file() {
+            if let Err(e) = self.open_markdown_path(&path) { self.status = e; }
+        }
+    }
+
+    fn draw_markdown(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close
+            && self.markdown.as_ref().is_some_and(document::Markdown::dirty) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.md_close = true;
+        }
+        let mut save = ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S));
+        let mut back = false;
+        let mut append = false;
+        let mut open = false;
+        egui::TopBottomPanel::top("md-toolbar").show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.heading("repo · Markdown");
+                if ui.button("시나리오로 돌아가기").clicked() { back = true; }
+                if ui.button("MD 열기").clicked() { open = true; }
+                if ui.button("MD 이어 붙이기").clicked() { append = true; }
+                if ui.button("저장 (Ctrl/Cmd+S)").clicked() { save = true; }
+                if let Some(d) = &mut self.markdown {
+                    if ui.button("실행 취소").clicked() { d.undo(false); }
+                    if ui.button("다시 실행").clicked() { d.undo(true); }
+                }
+            });
+        });
+        if save {
+            if let Some(d) = &mut self.markdown {
+                self.status = match d.save() { Ok(()) => "MD 저장 완료".into(), Err(e) => e };
+            }
+        }
+        if open { self.pick_markdown(); }
+        if append {
+            if let Some(path) = rfd::FileDialog::new().add_filter("Markdown", &["md","markdown"]).pick_file() {
+                if let Some(d) = &mut self.markdown {
+                    self.status = match d.append(&path) { Ok(()) => "현재 MD 끝에 추가 완료 · 저장 필요".into(), Err(e) => e };
+                }
+            }
+        }
+        if back {
+            if self.markdown.as_ref().is_some_and(document::Markdown::dirty) {
+                self.status = "MD를 먼저 저장하세요.".into();
+            } else { self.markdown = None; return; }
+        }
+        egui::TopBottomPanel::bottom("md-status").show(ctx, |ui| {
+            if let Some(d) = &self.markdown {
+                ui.label(format!("{} · {}자 · {}", d.path.display(),d.text.chars().count(),if d.dirty() {"미저장"} else {"저장됨"}));
+            }
+            ui.label(&self.status);
+        });
+        egui::CentralPanel::default().show(ctx, |ui| {
+            if let Some(d) = &mut self.markdown { d.draw(ui); }
+        });
+        if self.md_close {
+            let mut save_exit = false;
+            let mut discard = false;
+            let mut cancel = false;
+            egui::Window::new("MD 종료 확인").collapsible(false).show(ctx, |ui| {
+                ui.label("저장하지 않은 Markdown 변경 사항이 있습니다.");
+                if ui.button("저장 후 종료").clicked() { save_exit = true; }
+                if ui.button("변경 사항 버리고 종료").clicked() { discard = true; }
+                if ui.button("취소").clicked() { cancel = true; }
+            });
+            if save_exit {
+                if let Some(d) = &mut self.markdown {
+                    match d.save() { Ok(()) => { self.allow_close = true; self.md_close = false; }, Err(e) => { self.status = e; self.md_close = false; } }
+                }
+            }
+            if discard { self.allow_close = true; self.md_close = false; }
+            if cancel { self.md_close = false; }
+            if self.allow_close { ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
+        }
+    }
+
     fn draw(&mut self, ctx: &egui::Context) {
+        if self.markdown.is_some() { self.draw_markdown(ctx); return; }
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close
             && self.project.as_ref().is_some_and(Project::dirty) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -526,6 +627,11 @@ impl Desktop {
                 ui.heading("repo");
                 if ui.button("새 작품").clicked() { self.open(true); }
                 if ui.button("작품 열기").clicked() { self.open(false); }
+                if ui.button("MD 열기").clicked() { self.pick_markdown(); }
+                if ui.button(if self.continuous { "A4 페이지" } else { "연속 편집" }).clicked() {
+                    self.continuous = !self.continuous;
+                    self.pending_selection = Some(self.selection);
+                }
                 ui.add_enabled_ui(self.project.is_some(), |ui| {
                     if ui.button("저장").clicked() { self.save(); }
                     if ui.button("실행 취소").clicked() { self.undo(false); }
@@ -616,16 +722,41 @@ impl Desktop {
         egui::CentralPanel::default().show(ctx, |ui| {
             if let Some(p) = &mut self.project {
                 ui.heading(&p.title);
-                let mut text = p.buffer.text.clone();
-                let jump = self.pending_selection.take();
-                if let Some((start, end)) = jump {
+                let full = p.buffer.text.clone();
+                let pages = if self.continuous { vec![0..full.len()] } else { document::pages(&full,false) };
+                let mut jump = self.pending_selection.take();
+                if let Some((start,_)) = jump {
+                    let at = char_to_byte(&full,start);
+                    self.scenario_page = pages.iter().position(|r| at < r.end).unwrap_or(pages.len()-1);
+                }
+                self.scenario_page = self.scenario_page.min(pages.len()-1);
+                let mut target = self.scenario_page;
+                if !self.continuous {
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(target>0,egui::Button::new("이전 페이지")).clicked() { target -= 1; }
+                        ui.label(format!("페이지 {} / {}",self.scenario_page+1,pages.len()));
+                        if ui.add_enabled(target+1<pages.len(),egui::Button::new("다음 페이지")).clicked() { target += 1; }
+                    });
+                }
+                if target != self.scenario_page {
+                    self.scenario_page = target;
+                    let at = full[..pages[target].start].chars().count();
+                    jump = Some((at,at));
+                }
+                let active = self.scenario_page;
+                let span = pages[active].clone();
+                let offset = full[..span.start].chars().count();
+                let mut text = full[span.clone()].to_owned();
+                if let Some((start,end)) = jump {
                     let len = text.chars().count();
-                    let mut state = TextEdit::load_state(ctx, editor_id).unwrap_or_default();
+                    let start = start.saturating_sub(offset).min(len);
+                    let end = end.saturating_sub(offset).min(len);
+                    let mut state = TextEdit::load_state(ctx,editor_id).unwrap_or_default();
                     state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-                        egui::text::CCursor::new(start.min(len)), egui::text::CCursor::new(end.min(len)))));
-                    state.store(ctx, editor_id);
+                        egui::text::CCursor::new(start),egui::text::CCursor::new(end))));
+                    state.store(ctx,editor_id);
                     ctx.memory_mut(|m| m.request_focus(editor_id));
-                    self.selection = (start.min(len), end.min(len));
+                    self.selection = (offset+start,offset+end);
                 }
                 let mut layouter = |ui: &egui::Ui, raw: &str, wrap_width: f32| {
                     let mut job = manuscript_layout(raw, egui::TextStyle::Body.resolve(ui.style()),
@@ -633,32 +764,63 @@ impl Desktop {
                     job.wrap.max_width = wrap_width;
                     ui.fonts(|fonts| fonts.layout_job(job))
                 };
-                let output = egui::ScrollArea::vertical().show(ui, |ui| {
+                let mut changed = false;
+                let mut selected_page = None;
+                let continuous = self.continuous;
+                let mut editor = |ui: &mut egui::Ui| {
                     let output = TextEdit::multiline(&mut text).id(editor_id)
-                        .desired_width(f32::INFINITY).desired_rows(24)
+                        .desired_width(f32::INFINITY).desired_rows(if continuous {24} else {document::ROWS})
                         .font(egui::TextStyle::Body).layouter(&mut layouter).show(ui);
-                    if jump.is_some() {
-                        if let Some(range) = output.cursor_range {
+                    if let Some(range) = output.cursor_range {
+                        self.selection = (offset+range.primary.ccursor.index,offset+range.secondary.ccursor.index);
+                        if jump.is_some() {
                             let rect = output.galley.pos_from_cursor(&range.primary).translate(output.galley_pos.to_vec2());
-                            ui.scroll_to_rect(rect, Some(egui::Align::Center));
+                            ui.scroll_to_rect(rect,Some(egui::Align::Center));
                         }
                     }
-                    output
-                }).inner;
-                if let Some(range) = output.cursor_range {
-                    self.selection = (range.primary.ccursor.index, range.secondary.ccursor.index);
-                }
-                if output.response.lost_focus() {
-                    self.manuscript_ime.preedit.clear();
-                }
-                if output.response.changed() {
-                    self.status = match p.edit(&text) {
+                    if output.response.lost_focus() { self.manuscript_ime.preedit.clear(); }
+                    changed = output.response.changed();
+                };
+                egui::ScrollArea::both().show(ui, |ui| {
+                    if continuous { editor(ui); }
+                    else {
+                        for (i,r) in pages.iter().enumerate() {
+                            document::paper(ui,i+1,pages.len(),|ui| {
+                                if i == active { editor(ui); }
+                                else {
+                                    let job = manuscript_layout(&full[r.clone()],egui::TextStyle::Body.resolve(ui.style()),
+                                        ui.visuals().text_color(),ui.visuals().dark_mode);
+                                    if ui.add(egui::Label::new(job).sense(egui::Sense::click())).clicked()
+                                        || ui.button("이 페이지 편집").clicked() { selected_page=Some(i); }
+                                }
+                            });
+                        }
+                    }
+                });
+                if changed {
+                    let mut next = full.clone();
+                    next.replace_range(span,&text);
+                    self.status = match p.edit(&next) {
                         Ok(()) => "SQLite 편집 기록 저장 · Ctrl/Cmd+S: TXT 저장".into(),
                         Err(e) => format!("편집 기록 오류: {e}"),
                     };
+                    if !self.continuous {
+                        let updated = document::pages(&p.buffer.text,false);
+                        let at = char_to_byte(&p.buffer.text,self.selection.0);
+                        let page = updated.iter().position(|r| at < r.end).unwrap_or(updated.len()-1);
+                        if page != active || updated[page].start != pages[active].start {
+                            self.pending_selection = Some(self.selection);
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+                if let Some(i) = selected_page {
+                    let at = full[..pages[i].start].chars().count();
+                    self.pending_selection = Some((at,at));
+                    ctx.request_repaint();
                 }
             } else {
-                ui.centered_and_justified(|ui| { ui.label("새 작품 또는 기존 작품 폴더를 선택하세요."); });
+                ui.centered_and_justified(|ui| { ui.label("새 작품, 기존 작품 폴더 또는 MD 파일을 선택하세요."); });
             }
         });
         if self.help {
