@@ -14,6 +14,7 @@ mod export_pdf;
 #[path = "../../rust/src/zip_writer.rs"]
 mod zip_writer;
 mod document;
+mod printing;
 #[cfg(feature = "gui-smoke")]
 mod smoke;
 
@@ -344,6 +345,9 @@ struct Desktop {
     continuous: bool,
     scenario_page: usize,
     md_close: bool,
+    print_dialog: bool,
+    print_options: printing::Options,
+    print_page: usize,
 }
 
 impl Desktop {
@@ -368,6 +372,7 @@ impl Desktop {
             "SQLite 복구본과 TXT가 다릅니다. TXT 백업 완료. 확인 후 저장하세요.".into()
         } else { "작품 열기 완료".into() };
         self.project = Some(project);
+        self.print_dialog=false;
         self.scenario_page = 0;
         self.selected = None;
         self.filter.clear();
@@ -499,6 +504,7 @@ impl Desktop {
             return Err("현재 시나리오를 먼저 저장하세요.".into());
         }
         self.markdown = Some(document::Markdown::open(path)?);
+        self.print_dialog=false;
         self.status = "Markdown 열기 완료".into();
         self.md_close = false;
         Ok(())
@@ -510,6 +516,80 @@ impl Desktop {
         }
     }
 
+    fn begin_print(&mut self) {
+        if let Some(d)=&mut self.markdown {d.finish();}
+        if self.markdown.is_some() || self.project.is_some() {
+            self.print_dialog=true;
+            self.print_page=0;
+        }
+    }
+
+    fn print_plan(&self) -> Option<printing::Plan> {
+        if let Some(d)=&self.markdown {Some(printing::plan(&d.text,true,"",self.print_options))}
+        else {self.project.as_ref().map(|p|printing::plan(&p.buffer.text,false,&p.title,self.print_options))}
+    }
+
+    fn draw_print(&mut self,ctx:&egui::Context) {
+        if !self.print_dialog {return;}
+        let mut keep=true;
+        let mut action=None;
+        let mut plan=match self.print_plan(){Some(p)=>p,None=>{self.print_dialog=false;return;}};
+        egui::Window::new("인쇄 · PDF 출력").open(&mut keep).default_width(540.0).show(ctx,|ui|{
+            ui.horizontal_wrapped(|ui|{
+                ui.label("A4 · 세로");
+                ui.checkbox(&mut self.print_options.numbered,"페이지 번호");
+                ui.checkbox(&mut self.print_options.color,"색상");
+            });
+            if let Some(updated)=self.print_plan(){plan=updated;}
+            self.print_page=self.print_page.min(plan.pages.len()-1);
+            ui.horizontal(|ui|{
+                if ui.add_enabled(self.print_page>0,egui::Button::new("이전")).clicked(){self.print_page-=1;}
+                ui.label(format!("인쇄 페이지 {} / {}",self.print_page+1,plan.pages.len()));
+                if ui.add_enabled(self.print_page+1<plan.pages.len(),egui::Button::new("다음")).clicked(){self.print_page+=1;}
+            });
+            let scale=(ui.available_width()/document::PAGE_WIDTH).min(0.72).max(0.2);
+            egui::ScrollArea::vertical().max_height(450.0).show(ui,|ui|{
+                let (rect,_)=ui.allocate_exact_size(egui::vec2(document::PAGE_WIDTH*scale,document::PAGE_HEIGHT*scale),egui::Sense::hover());
+                let painter=ui.painter_at(rect);
+                painter.rect_filled(rect,0.0,Color32::WHITE);
+                for row in &plan.pages[self.print_page] {
+                    let x=rect.left()+row.x*scale;
+                    let y=rect.top()+(row.y-row.size)*scale;
+                    if row.code {
+                        painter.rect_filled(egui::Rect::from_min_size(egui::pos2(x-3.0*scale,y-2.0*scale),
+                            egui::vec2((document::PAGE_WIDTH-row.x-document::MARGIN+3.0)*scale,(row.size+5.0)*scale)),0.0,Color32::from_rgb(240,242,247));
+                    }
+                    let color=Color32::from_rgb((row.color[0]*255.0) as u8,(row.color[1]*255.0) as u8,(row.color[2]*255.0) as u8);
+                    painter.text(egui::pos2(x,y),egui::Align2::LEFT_TOP,&row.text,
+                        egui::FontId::proportional(row.size*scale),color);
+                }
+                if plan.numbered {
+                    painter.text(egui::pos2(rect.center().x,rect.bottom()-27.0*scale),egui::Align2::CENTER_BOTTOM,
+                        format!("{} / {}",self.print_page+1,plan.pages.len()),egui::FontId::proportional(9.0*scale),Color32::GRAY);
+                }
+            });
+            ui.horizontal_wrapped(|ui|{
+                if ui.button("PDF 저장").clicked(){action=Some(false);}
+                if ui.button("PDF 저장 후 열기 / 인쇄").clicked(){action=Some(true);}
+            });
+            ui.small("PDF 뷰어에서 프린터와 인쇄 범위를 선택하세요. 기존 파일은 덮어쓰지 않습니다.");
+        });
+        self.print_dialog=keep;
+        if let Some(open)=action {
+            let default=self.markdown.as_ref().and_then(|d|d.path.file_stem()).and_then(|s|s.to_str()).unwrap_or("작품");
+            if let Some(path)=rfd::FileDialog::new().add_filter("PDF",&["pdf"]).set_file_name(format!("{default}.pdf")).save_file(){
+                let path=printing::pdf_path(path);
+                self.status=match printing::save_pdf(&plan,&path){
+                    Ok(()) if open=>match printing::open_pdf(&path){
+                        Ok(())=>"PDF 저장 및 뷰어 열기 요청 완료 · 뷰어에서 인쇄하세요.".into(),
+                        Err(e)=>format!("PDF 저장 완료 · 뷰어 열기 실패: {e}"),
+                    },
+                    Ok(())=>"인쇄용 PDF 저장 완료".into(),Err(e)=>e,
+                };
+            }
+        }
+    }
+
     fn draw_markdown(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close
             && self.markdown.as_ref().is_some_and(document::Markdown::dirty) {
@@ -517,6 +597,7 @@ impl Desktop {
             self.md_close = true;
         }
         let mut save = ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S));
+        if ctx.input_mut(|i|i.consume_key(Modifiers::COMMAND,Key::P)){self.begin_print();}
         let mut back = false;
         let mut append = false;
         let mut open = false;
@@ -527,6 +608,7 @@ impl Desktop {
                 if ui.button("MD 열기").clicked() { open = true; }
                 if ui.button("MD 이어 붙이기").clicked() { append = true; }
                 if ui.button("저장 (Ctrl/Cmd+S)").clicked() { save = true; }
+                if ui.button("인쇄 / PDF").clicked() { self.begin_print(); }
                 if let Some(d) = &mut self.markdown {
                     if ui.button("실행 취소").clicked() { d.undo(false); }
                     if ui.button("다시 실행").clicked() { d.undo(true); }
@@ -549,7 +631,7 @@ impl Desktop {
         if back {
             if self.markdown.as_ref().is_some_and(document::Markdown::dirty) {
                 self.status = "MD를 먼저 저장하세요.".into();
-            } else { self.markdown = None; return; }
+            } else { self.markdown = None; self.print_dialog=false; return; }
         }
         egui::TopBottomPanel::bottom("md-status").show(ctx, |ui| {
             if let Some(d) = &self.markdown {
@@ -560,6 +642,7 @@ impl Desktop {
         egui::CentralPanel::default().show(ctx, |ui| {
             if let Some(d) = &mut self.markdown { d.draw(ui); }
         });
+        self.draw_print(ctx);
         if self.md_close {
             let mut save_exit = false;
             let mut discard = false;
@@ -609,6 +692,7 @@ impl Desktop {
             if shortcut(Key::T) { self.title_dialog = self.project.as_ref().map(|p| p.title.clone()); }
             let shifted = Modifiers::COMMAND | Modifiers::SHIFT;
             if ctx.input_mut(|i| i.consume_key(shifted, Key::P)) { self.preview = !self.preview; }
+            else if shortcut(Key::P) {self.begin_print();}
             if ctx.input_mut(|i| i.consume_key(shifted, Key::H)) { self.show_history(); }
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1)) { self.help = !self.help; }
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F6)) {
@@ -634,6 +718,7 @@ impl Desktop {
                 }
                 ui.add_enabled_ui(self.project.is_some(), |ui| {
                     if ui.button("저장").clicked() { self.save(); }
+                    if ui.button("인쇄 / PDF").clicked() { self.begin_print(); }
                     if ui.button("실행 취소").clicked() { self.undo(false); }
                     if ui.button("다시 실행").clicked() { self.undo(true); }
                     if ui.button("미리보기").clicked() { self.preview = !self.preview; }
@@ -823,6 +908,7 @@ impl Desktop {
                 ui.centered_and_justified(|ui| { ui.label("새 작품, 기존 작품 폴더 또는 MD 파일을 선택하세요."); });
             }
         });
+        self.draw_print(ctx);
         if self.help {
             egui::Window::new("도움말").open(&mut self.help).show(ctx, |ui| {
                 ui.label("Ctrl/Cmd+N/O/S: 새 작품 / 열기 / 저장");
@@ -830,6 +916,7 @@ impl Desktop {
                 ui.label("Ctrl/Cmd+T: 제목 변경");
                 ui.label("Ctrl/Cmd+Shift+O: 오브젝트 등록 · Ctrl/Cmd+G: 다음 등장");
                 ui.label("Ctrl/Cmd+Shift+P/H: 미리보기 / 이력");
+                ui.label("Ctrl/Cmd+P: 인쇄용 PDF 미리보기 및 저장");
                 ui.label("F6: 패널 전환 · Esc: 원고 포커스");
             });
         }
