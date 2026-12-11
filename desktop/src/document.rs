@@ -8,7 +8,7 @@ pub const PAGE_WIDTH: f32 = 595.0;
 pub const PAGE_HEIGHT: f32 = 842.0;
 pub const MARGIN: f32 = 48.0;
 pub const ROWS: usize = 38;
-const COLS: usize = 48;
+const COLS: usize = 64;
 
 fn width(s: &str) -> usize {
     s.chars().map(|c| if c == '\t' { 4 } else if c.is_ascii() { 1 } else { 2 }).sum()
@@ -53,6 +53,7 @@ pub fn blocks(text: &str) -> Vec<Block> {
     let mut out = Vec::new();
     for raw in text.split_inclusive('\n') {
         let line = raw.trim_end_matches(['\r','\n']);
+        let line = if pos==0 { line.strip_prefix('\u{feff}').unwrap_or(line) } else { line };
         let kind = if let Some((ch,n,lang)) = &open {
             if fence(line).is_some_and(|(c,k,info)| c == *ch && k >= *n && info.is_empty()) {
                 let lang = lang.clone();
@@ -86,9 +87,8 @@ pub fn pages(text: &str, markdown: bool) -> Vec<Range<usize>> {
     let mut used = 0;
     for b in lines {
         let s = &text[b.range.clone()];
-        let weight = if markdown && matches!(b.kind, Kind::Heading(_)) { 2 } else { 1 };
+        let weight = if markdown && matches!(b.kind, Kind::Heading(_) | Kind::Code(_) | Kind::Fence(_)) { 2 } else { 1 };
         // Split only exceptionally long physical lines at grapheme boundaries.
-        let mut row_start = b.range.start;
         let mut col = 0;
         let mut rows = 1;
         if used + weight > ROWS && b.range.start > page_start {
@@ -100,12 +100,11 @@ pub fn pages(text: &str, markdown: bool) -> Vec<Range<usize>> {
                 rows += 1; col = 0;
                 if used + rows * weight > ROWS && b.range.start+i > page_start {
                     result.push(page_start..b.range.start+i);
-                    page_start = b.range.start+i; row_start = page_start; used = 0; rows = 1;
+                    page_start = b.range.start+i; used = 0; rows = 1;
                 }
             }
             col += w;
         }
-        let _ = row_start;
         used += rows * weight;
     }
     if page_start < text.len() || result.is_empty() { result.push(page_start..text.len()); }
@@ -118,9 +117,10 @@ pub fn paper(ui: &mut egui::Ui, number: usize, total: usize, draw: impl FnOnce(&
     egui::Frame::new().fill(paper).stroke(egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color))
         .inner_margin(egui::Margin::same(MARGIN as i8)).show(ui, |ui| {
             ui.set_width(PAGE_WIDTH - MARGIN*2.0);
-            ui.set_min_height(PAGE_HEIGHT - MARGIN*2.0);
+            let top = ui.cursor().top();
             draw(ui);
-            ui.add_space((PAGE_HEIGHT - MARGIN - ui.min_rect().height() - MARGIN - 18.0).max(0.0));
+            let body = ui.cursor().top() - top;
+            ui.add_space((PAGE_HEIGHT - MARGIN*2.0 - body - 18.0).max(0.0));
             ui.vertical_centered(|ui| { ui.small(format!("{number} / {total}")); });
         });
     ui.add_space(18.0);
@@ -167,21 +167,74 @@ fn inline(ui: &egui::Ui, text: &str, size: f32, bold: bool, italic: bool) -> egu
     job
 }
 
+// Lightweight display-only token coloring, not a compiler.
+fn code_layout(ui: &egui::Ui, line: &str, lang: &str) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let dark = ui.visuals().dark_mode;
+    let plain = ui.visuals().text_color();
+    let kw = if dark { Color32::from_rgb(165,170,255) } else { Color32::from_rgb(75,55,175) };
+    let string = if dark { Color32::from_rgb(155,215,145) } else { Color32::from_rgb(30,110,45) };
+    let comment = if dark { Color32::from_gray(150) } else { Color32::from_gray(100) };
+    let number = if dark { Color32::from_rgb(240,180,100) } else { Color32::from_rgb(150,80,10) };
+    let mut rest = line;
+    let language = lang.to_ascii_lowercase();
+    let hash_comment = ["python","py","bash","sh","shell","yaml","yml","ruby","rb","r","toml"].contains(&language.as_str());
+    while !rest.is_empty() {
+        let ch = rest.chars().next().unwrap();
+        let (n,color) = if (hash_comment && ch=='#') || rest.starts_with("//") {
+            (rest.len(),comment)
+        } else if ch=='"' || ch=='\'' {
+            let mut len=ch.len_utf8(); let mut escape=false;
+            for c in rest[ch.len_utf8()..].chars() {
+                len+=c.len_utf8();
+                if !escape && c==ch { break; }
+                if !escape && c=='\\' { escape=true; } else { escape=false; }
+            }
+            (len,string)
+        } else if ch.is_ascii_alphabetic() || ch=='_' {
+            let n=rest.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b==b'_').count();
+            let word=&rest[..n];
+            let reserved=["fn","let","mut","pub","struct","enum","impl","use","match","if","else","for","while","return","const","static","class","def","import","from","async","await","function","var","new","true","false","null","None","True","False","int","void","SELECT","FROM","WHERE"];
+            (n,if reserved.contains(&word) {kw} else {plain})
+        } else if ch.is_ascii_digit() {
+            (rest.bytes().take_while(|b| b.is_ascii_digit() || *b==b'.').count(),number)
+        } else { (ch.len_utf8(),plain) };
+        job.append(&rest[..n],0.0,egui::TextFormat { font_id:egui::FontId::monospace(14.0),color,..Default::default() });
+        rest=&rest[n..];
+    }
+    job
+}
+
 pub fn render_block(ui: &mut egui::Ui, raw: &str, kind: &Kind) -> bool {
     let line = raw.trim_end_matches(['\r','\n']);
     let sense = egui::Sense::click();
     match kind {
         Kind::Blank => ui.add(egui::Label::new(" ").sense(sense)).clicked(),
         Kind::Fence(lang) => ui.add(egui::Label::new(RichText::new(format!("Code · {lang}")).monospace().weak()).sense(sense)).clicked(),
-        Kind::Code(_) => egui::Frame::new().fill(ui.visuals().faint_bg_color).inner_margin(4).show(ui, |ui| {
-            ui.add(egui::Label::new(RichText::new(line).monospace()).sense(sense)).clicked()
+        Kind::Code(lang) => egui::Frame::new().fill(ui.visuals().faint_bg_color).inner_margin(4).show(ui, |ui| {
+            ui.add(egui::Label::new(code_layout(ui,line,lang)).sense(sense)).clicked()
         }).inner,
         Kind::Heading(n) => {
             let t = line.trim_start().trim_start_matches('#').trim();
             ui.add(egui::Label::new(inline(ui,t,(27.0 - *n as f32*2.5).max(14.0),true,false)).sense(sense)).clicked()
         }
         Kind::Rule => ui.add(egui::Label::new("────────────────────────").sense(sense)).clicked(),
-        Kind::Table => ui.add(egui::Label::new(RichText::new(line).monospace()).sense(sense)).clicked(),
+        Kind::Table => {
+            let cells: Vec<&str> = line.trim().trim_matches('|').split('|').map(str::trim).collect();
+            let divider = cells.iter().all(|c| !c.is_empty() && c.chars().all(|ch| ch=='-' || ch==':' || ch.is_whitespace()));
+            if divider { ui.add(egui::Label::new("────────────────────────").sense(sense)).clicked() }
+            else {
+                let w = (ui.available_width()/cells.len().max(1) as f32 - 8.0).max(40.0);
+                ui.horizontal(|ui| {
+                    let mut clicked=false;
+                    for cell in cells {
+                        clicked |= ui.add_sized([w,20.0],egui::Label::new(inline(ui,cell,14.0,false,false)).sense(sense)).clicked();
+                        ui.separator();
+                    }
+                    clicked
+                }).inner
+            }
+        },
         Kind::Quote => ui.add(egui::Label::new(inline(ui,&format!("│ {}",line.trim_start().trim_start_matches('>').trim_start()),15.0,false,true)).sense(sense)).clicked(),
         Kind::List => {
             let t = line.trim_start();
@@ -211,7 +264,6 @@ pub struct Markdown {
     redo: Vec<String>,
     pub source: bool,
     pub editing: Option<(Range<usize>,String)>,
-    pub page: usize,
 }
 
 impl Markdown {
@@ -221,7 +273,7 @@ impl Markdown {
             return Err("MD 파일을 선택하세요.".into());
         }
         let text = fs::read_to_string(&path).map_err(|e|e.to_string())?;
-        Ok(Self { path, disk:text.clone(), text, undo:Vec::new(), redo:Vec::new(), source:false, editing:None, page:0 })
+        Ok(Self { path, disk:text.clone(), text, undo:Vec::new(), redo:Vec::new(), source:false, editing:None })
     }
     pub fn dirty(&self) -> bool { self.text != self.disk || self.editing.as_ref().is_some_and(|(r,s)| &self.text[r.clone()] != s.as_str()) }
     pub fn change(&mut self, next: String) {
