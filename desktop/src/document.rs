@@ -13,9 +13,20 @@ const COLS: usize = 64;
 #[derive(Clone,Copy,Debug,PartialEq)]
 pub struct PageSettings {pub top:f32,pub bottom:f32,pub left:f32,pub right:f32}
 impl Default for PageSettings {
-    fn default()->Self{Self{top:20.0,bottom:20.0,left:20.0,right:20.0}}
+    fn default()->Self{Self::NORMAL}
 }
 impl PageSettings {
+    pub const NARROW:Self=Self{top:12.7,bottom:12.7,left:12.7,right:12.7};
+    pub const NORMAL:Self=Self{top:25.4,bottom:25.4,left:25.4,right:25.4};
+    pub const MODERATE:Self=Self{top:25.4,bottom:25.4,left:19.05,right:19.05};
+    pub const WIDE:Self=Self{top:25.4,bottom:25.4,left:50.8,right:50.8};
+    pub const COMPACT:Self=Self{top:20.0,bottom:20.0,left:20.0,right:20.0};
+    pub const PRESETS:[(&'static str,Self);5]=[
+        ("보통",Self::NORMAL),("좁게",Self::NARROW),("적당히",Self::MODERATE),("넓게",Self::WIDE),("기존 기본",Self::COMPACT)
+    ];
+    pub fn preset_name(self)->&'static str{
+        Self::PRESETS.iter().find(|(_,p)|*p==self).map(|(name,_)|*name).unwrap_or("사용자 지정")
+    }
     fn pt(mm:f32)->f32{mm*72.0/25.4}
     pub fn x(self)->f32{Self::pt(self.left)}
     pub fn y(self)->f32{Self::pt(self.top)}
@@ -25,11 +36,38 @@ impl PageSettings {
     pub fn height(self)->f32{PAGE_HEIGHT-self.y()-self.bottom_pt()}
     pub fn controls(&mut self,ui:&mut egui::Ui)->bool{
         let before=*self;
-        ui.menu_button(format!("여백 ↑{} ↓{} ←{} →{} mm",self.top,self.bottom,self.left,self.right),|ui|{
+        ui.menu_button(format!("여백: {}",self.preset_name()),|ui|{
+            for (name,preset) in Self::PRESETS {
+                let selected=*self==preset;
+                let clicked=ui.horizontal(|ui|{
+                    let (rect,response)=ui.allocate_exact_size(egui::vec2(34.0,48.0),egui::Sense::click());
+                    let painter=ui.painter();
+                    painter.rect_filled(rect,0.0,Color32::WHITE);
+                    painter.rect_stroke(rect,0.0,egui::Stroke::new(1.0_f32,Color32::GRAY),egui::StrokeKind::Inside);
+                    let body=egui::Rect::from_min_max(
+                        rect.min+egui::vec2(rect.width()*preset.left/210.0,rect.height()*preset.top/297.0),
+                        rect.max-egui::vec2(rect.width()*preset.right/210.0,rect.height()*preset.bottom/297.0));
+                    painter.rect_filled(body,0.0,Color32::from_rgb(220,230,242));
+                    let mut y=body.top()+3.0;
+                    while y<body.bottom()-2.0{
+                        painter.line_segment([egui::pos2(body.left()+1.0,y),egui::pos2(body.right()-1.0,y)],egui::Stroke::new(0.6_f32,Color32::GRAY));
+                        y+=4.0;
+                    }
+                    let label=ui.vertical(|ui|{
+                        let clicked=ui.selectable_label(selected,name).on_hover_text("이 여백을 모든 페이지에 적용").clicked();
+                        ui.small(format!("위·아래 {} / 좌·우 {} mm",preset.top,preset.left));
+                        clicked
+                    });
+                    response.clicked()||label.inner
+                }).inner;
+                if clicked{*self=preset;ui.close_menu();}
+            }
+            ui.separator();
+            ui.label("사용자 지정 여백");
             for (label,value) in [("위",&mut self.top),("아래",&mut self.bottom),("왼쪽",&mut self.left),("오른쪽",&mut self.right)]{
                 ui.horizontal(|ui|{ui.label(label);ui.add(egui::DragValue::new(value).range(5.0..=60.0).speed(0.5).suffix(" mm"));});
             }
-            if ui.button("기본값 20 mm").clicked(){*self=Self::default();}
+            if ui.button("보통 여백 복원").clicked(){*self=Self::default();}
         });
         *self!=before
     }
@@ -525,6 +563,22 @@ mod tests {
             let p=pages(&s,md);
             assert!(p.len()>2);
             assert_eq!(p.iter().map(|r|&s[r.clone()]).collect::<String>(),s);
+        }
+    }
+    #[test]
+    fn standard_margin_presets_have_distinct_body_sizes(){
+        assert_eq!(PageSettings::default(),PageSettings::NORMAL);
+        assert_eq!(PageSettings::NARROW.preset_name(),"좁게");
+        assert_eq!(PageSettings::WIDE.preset_name(),"넓게");
+        assert_eq!(PageSettings::MODERATE.preset_name(),"적당히");
+        assert_eq!(PageSettings::COMPACT.preset_name(),"기존 기본");
+        assert!(PageSettings::NARROW.width()>PageSettings::NORMAL.width());
+        assert!(PageSettings::NORMAL.width()>PageSettings::WIDE.width());
+        assert!((PageSettings::NORMAL.width()- (210.0-50.8)*72.0/25.4).abs()<0.1);
+        let custom=PageSettings{top:13.0,..PageSettings::NORMAL};
+        assert_eq!(custom.preset_name(),"사용자 지정");
+        for (_,preset) in PageSettings::PRESETS{
+            assert!(preset.width()>0.0&&preset.height()>0.0);
         }
     }
     #[test]
