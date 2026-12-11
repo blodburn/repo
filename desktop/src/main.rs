@@ -14,6 +14,7 @@ mod export_pdf;
 #[path = "../../rust/src/zip_writer.rs"]
 mod zip_writer;
 mod document;
+mod rich_markdown;
 mod printing;
 #[cfg(feature = "gui-smoke")]
 mod smoke;
@@ -354,6 +355,7 @@ struct Desktop {
     print_direct_confirm: bool,
     dropped_markdown: Option<PathBuf>,
     drop_notice: Option<String>,
+    page_settings: document::PageSettings,
 }
 
 impl Desktop {
@@ -614,8 +616,8 @@ impl Desktop {
     }
 
     fn print_plan(&self) -> Option<printing::Plan> {
-        if let Some(d)=&self.markdown {Some(printing::plan(&d.text,true,"",self.print_options))}
-        else {self.project.as_ref().map(|p|printing::plan(&p.buffer.text,false,&p.title,self.print_options))}
+        if let Some(d)=&self.markdown {Some(printing::plan_with(&d.text,true,"",self.print_options,self.page_settings))}
+        else {self.project.as_ref().map(|p|printing::plan_with(&p.buffer.text,false,&p.title,self.print_options,self.page_settings))}
     }
 
     fn draw_print(&mut self,ctx:&egui::Context) {
@@ -626,6 +628,7 @@ impl Desktop {
         egui::Window::new("인쇄 · PDF 출력").open(&mut keep).default_width(540.0).show(ctx,|ui|{
             ui.horizontal_wrapped(|ui|{
                 ui.label("A4 · 세로");
+                self.page_settings.controls(ui);
                 ui.checkbox(&mut self.print_options.numbered,"페이지 번호");
                 ui.checkbox(&mut self.print_options.color,"색상");
             });
@@ -759,7 +762,7 @@ impl Desktop {
             ui.label(&self.status);
         });
         egui::CentralPanel::default().show(ctx, |ui| {
-            if let Some(d) = &mut self.markdown { d.draw(ui); }
+            if let Some(d) = &mut self.markdown { d.draw(ui,&mut self.page_settings); }
         });
         self.draw_print(ctx);
         if self.md_close {
@@ -927,9 +930,13 @@ impl Desktop {
         });
         egui::CentralPanel::default().show(ctx, |ui| {
             if let Some(p) = &mut self.project {
-                ui.heading(&p.title);
+                ui.horizontal_wrapped(|ui|{
+                    ui.heading(&p.title);
+                    if self.page_settings.controls(ui) {self.pending_selection=Some(self.selection);}
+                });
+                let settings=self.page_settings;
                 let full = p.buffer.text.clone();
-                let pages = if self.continuous { vec![0..full.len()] } else { document::measured_pages(ui,&full,false) };
+                let pages = if self.continuous { vec![0..full.len()] } else { document::measured_pages_with(ui,&full,false,settings) };
                 let mut jump = self.pending_selection.take();
                 if let Some((start,_)) = jump {
                     let at = char_to_byte(&full,start);
@@ -991,7 +998,7 @@ impl Desktop {
                     if continuous { editor(ui); }
                     else {
                         for (i,r) in pages.iter().enumerate() {
-                            document::paper(ui,i+1,pages.len(),|ui| {
+                            document::paper_with(ui,i+1,pages.len(),settings,|ui| {
                                 if i == active { editor(ui); }
                                 else {
                                     let job = manuscript_layout(&full[r.clone()],egui::TextStyle::Body.resolve(ui.style()),
@@ -1011,7 +1018,7 @@ impl Desktop {
                         Err(e) => format!("편집 기록 오류: {e}"),
                     };
                     if !self.continuous {
-                        let updated = document::measured_pages(ui,&p.buffer.text,false);
+                        let updated = document::measured_pages_with(ui,&p.buffer.text,false,settings);
                         let at = char_to_byte(&p.buffer.text,self.selection.0);
                         let page = updated.iter().position(|r| at < r.end).unwrap_or(updated.len()-1);
                         if page != active || updated[page].start != pages[active].start {
@@ -1172,6 +1179,14 @@ fn install_korean_font(ctx: &egui::Context) {
         fonts.font_data.insert("korean-system".into(), egui::FontData::from_owned(bytes).into());
         fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "korean-system".into());
         fonts.families.entry(egui::FontFamily::Monospace).or_default().push("korean-system".into());
+        let mut serif=Vec::new();
+        let serif_candidates=[PathBuf::from("C:/Windows/Fonts/batang.ttc"),PathBuf::from("/System/Library/Fonts/Supplemental/Songti.ttc"),PathBuf::from("/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc")];
+        if let Some(bytes)=serif_candidates.iter().find_map(|p|fs::read(p).ok()){
+            fonts.font_data.insert("repo-serif-system".into(),egui::FontData::from_owned(bytes).into());
+            serif.push("repo-serif-system".into());
+        }
+        serif.extend(fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default());
+        fonts.families.insert(egui::FontFamily::Name("repo-serif".into()),serif);
         ctx.set_fonts(fonts);
     }
 }
