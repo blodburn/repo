@@ -94,3 +94,22 @@ Markdown files remain independent of the scenario journal. Print and editor
 page counts may differ because print removes syntax markers and scenario
 notes and uses PDF font metrics. Embedded font and native print dialog
 support are not implemented. An optional page range exports only the chosen pages and renumbers them from 1. Physical print submission still requires platform acceptance testing.
+
+## Drag and drop Markdown
+
+Drop one local `.md` or `.markdown` file onto the window. With no MD open, it opens directly unless the scenario has unsaved edits. With an MD open, choose open as a new document or append to the current document. Unsaved content blocks replacement; unsupported and unreadable paths show an error. Multiple drops are rejected explicitly. Native Windows drag/drop is enabled; regression tests inject a dropped-file event. Physical Explorer/Finder drag and drop still needs native acceptance testing.
+
+## Direct visual editing and page margins
+
+The visual Markdown mode uses editable visible text, not a source-edit popup.
+Select text and use the formatting toolbar; source syntax is serialized behind
+the editor. GFM-style pipe tables are grouped into bordered rows and aligned,
+editable cells. Long text and oversized table rows are fragmented at grapheme
+boundaries for A4 page flow. The top page-margin menu offers Normal, Narrow, Moderate, Wide, and the previous 20 mm preset, with paper thumbnails. It also sets top/bottom/left/right
+independently (5–60 mm; default Normal 25.4 mm). Both scenario and Markdown editing use
+fixed A4 sheets and the configured body rectangle; printing uses those margins.
+Select an available installed system font and display size in Markdown mode.
+The font preference is for the visual editor, not a font embedded in .md or PDF.
+Settings are currently session-local. Complex nested Markdown, cross-block
+selection, image layout, true Word-compatible rich editing and exact screen/PDF
+layout parity still require further work. Native drag/drop still needs acceptance.

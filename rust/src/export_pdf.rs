@@ -133,6 +133,9 @@ pub struct PrintRow {
 }
 
 pub fn generate_print_pdf(pages: &[Vec<PrintRow>], numbered: bool) -> Vec<u8> {
+    generate_print_pdf_with(pages,numbered,48.0,27.0)
+}
+pub fn generate_print_pdf_with(pages: &[Vec<PrintRow>], numbered: bool,right_margin:f32,footer_y:f32) -> Vec<u8> {
     let empty = vec![Vec::new()];
     let pages = if pages.is_empty() { &empty[..] } else { pages };
     let mut chars = pages.iter().flatten().flat_map(|row| row.text.chars()).collect::<BTreeSet<_>>();
@@ -153,7 +156,7 @@ pub fn generate_print_pdf(pages: &[Vec<PrintRow>], numbered: bool) -> Vec<u8> {
         for row in rows {
             let y=841.89-row.y;
             if row.code {
-                writeln!(body,"q 0.94 0.95 0.97 rg {:.2} {:.2} {:.2} {:.2} re f Q",row.x-3.0,y-3.0,595.28-row.x-48.0+3.0,row.size+5.0).unwrap();
+                writeln!(body,"q 0.94 0.95 0.97 rg {:.2} {:.2} {:.2} {:.2} re f Q",row.x-3.0,y-3.0,595.28-row.x-right_margin+3.0,row.size+5.0).unwrap();
             }
             let hex=row.text.chars().map(hex_char).collect::<Vec<_>>().join("");
             writeln!(body,"BT /F1 {:.2} Tf {:.3} {:.3} {:.3} rg 1 0 0 1 {:.2} {:.2} Tm <{hex}> Tj ET",row.size,row.color[0],row.color[1],row.color[2],row.x,y).unwrap();
@@ -162,7 +165,7 @@ pub fn generate_print_pdf(pages: &[Vec<PrintRow>], numbered: bool) -> Vec<u8> {
             let footer=format!("{} / {}",i+1,pages.len());
             let hex=footer.chars().map(hex_char).collect::<Vec<_>>().join("");
             let x=(595.28-footer.chars().count() as f32*9.0)/2.0;
-            writeln!(body,"BT /F1 9 Tf 0.4 0.4 0.4 rg 1 0 0 1 {x:.2} 27 Tm <{hex}> Tj ET").unwrap();
+            writeln!(body,"BT /F1 9 Tf 0.4 0.4 0.4 rg 1 0 0 1 {x:.2} {footer_y:.2} Tm <{hex}> Tj ET").unwrap();
         }
         objects.push(stream(body.as_bytes()));
     }

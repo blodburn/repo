@@ -14,6 +14,7 @@ mod export_pdf;
 #[path = "../../rust/src/zip_writer.rs"]
 mod zip_writer;
 mod document;
+mod rich_markdown;
 mod printing;
 #[cfg(feature = "gui-smoke")]
 mod smoke;
@@ -352,6 +353,9 @@ struct Desktop {
     print_first: usize,
     print_last: usize,
     print_direct_confirm: bool,
+    dropped_markdown: Option<PathBuf>,
+    drop_notice: Option<String>,
+    page_settings: document::PageSettings,
 }
 
 impl Desktop {
@@ -514,6 +518,85 @@ impl Desktop {
         Ok(())
     }
 
+    fn receive_file_drop(&mut self, files: Vec<egui::DroppedFile>) {
+        if files.is_empty() { return; }
+        if self.dropped_markdown.is_some() {
+            self.drop_notice = Some("먼저 현재 파일 열기 또는 병합 선택을 완료하세요.".into());
+            return;
+        }
+        if files.len() != 1 {
+            self.drop_notice = Some("MD 파일은 한 번에 하나씩 놓으세요.".into());
+            return;
+        }
+        let Some(path) = files.into_iter().next().and_then(|f|f.path) else {
+            self.drop_notice = Some("파일 경로를 읽을 수 없습니다. MD 열기 버튼을 사용하세요.".into());
+            return;
+        };
+        if !path.is_file() || !path.extension().and_then(|s|s.to_str()).is_some_and(|s|
+            s.eq_ignore_ascii_case("md") || s.eq_ignore_ascii_case("markdown")) {
+            self.drop_notice = Some(format!("지원하지 않는 파일: {}\n.md 또는 .markdown 파일을 놓으세요.",path.display()));
+            return;
+        }
+        if self.markdown.is_some() {
+            self.status = format!("MD 파일 받음: {}",path.display());
+            self.dropped_markdown = Some(path);
+        } else if let Err(e) = self.open_markdown_path(&path) {
+            self.status=e.clone();
+            self.drop_notice=Some(e);
+        } else {
+            self.status=format!("Markdown 열기 완료: {}",path.display());
+        }
+    }
+
+    fn resolve_file_drop(&mut self, append: bool) {
+        let Some(path)=self.dropped_markdown.take() else {return;};
+        let result=if append {
+            self.markdown.as_mut().ok_or_else(||"현재 MD 파일이 없습니다.".to_owned())
+                .and_then(|doc|doc.append(&path))
+        } else { self.open_markdown_path(&path) };
+        match result {
+            Ok(())=>self.status=if append {"현재 MD 끝에 추가 완료 · 저장 필요".into()}
+                else {format!("Markdown 열기 완료: {}",path.display())},
+            Err(e)=>{self.status=e.clone();self.drop_notice=Some(e);}
+        }
+    }
+
+    fn draw_file_drop(&mut self, ctx:&egui::Context) {
+        if let Some(path)=self.dropped_markdown.clone() {
+            let mut action=None;
+            let dirty=self.markdown.as_ref().is_some_and(document::Markdown::dirty);
+            egui::Window::new("MD 파일 받음").collapsible(false).resizable(false).show(ctx,|ui|{
+                ui.label(path.display().to_string());
+                ui.label("현재 문서에 추가하거나 별도 문서로 여세요.");
+                if dirty {ui.label("현재 문서가 미저장 상태입니다. 이어 붙이거나 취소 후 저장하세요.");}
+                if ui.add_enabled(!dirty,egui::Button::new("새 문서로 열기")).clicked(){action=Some(0);}
+                if ui.button("현재 MD 끝에 이어 붙이기").clicked(){action=Some(1);}
+                if ui.button("취소").clicked(){action=Some(2);}
+            });
+            match action {
+                Some(0)=>self.resolve_file_drop(false),
+                Some(1)=>self.resolve_file_drop(true),
+                Some(2)=>{self.dropped_markdown=None;self.status="파일 열기 취소".into();},
+                _=>{}
+            }
+        }
+        if let Some(message)=self.drop_notice.clone(){
+            let mut dismiss=false;
+            egui::Window::new("파일 열기 안내").collapsible(false).resizable(false).show(ctx,|ui|{
+                ui.label(message);
+                if ui.button("확인").clicked(){dismiss=true;}
+            });
+            if dismiss {self.drop_notice=None;}
+        }
+        if ctx.input(|i|!i.raw.hovered_files.is_empty()) {
+            let rect=ctx.screen_rect();
+            let painter=ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground,egui::Id::new("md-file-hover")));
+            painter.rect_filled(rect,0.0,Color32::from_black_alpha(160));
+            painter.text(rect.center(),egui::Align2::CENTER_CENTER,
+                "MD 파일을 놓으세요",egui::FontId::proportional(24.0),Color32::WHITE);
+        }
+    }
+
     fn pick_markdown(&mut self) {
         if let Some(path) = rfd::FileDialog::new().add_filter("Markdown", &["md","markdown"]).pick_file() {
             if let Err(e) = self.open_markdown_path(&path) { self.status = e; }
@@ -533,8 +616,8 @@ impl Desktop {
     }
 
     fn print_plan(&self) -> Option<printing::Plan> {
-        if let Some(d)=&self.markdown {Some(printing::plan(&d.text,true,"",self.print_options))}
-        else {self.project.as_ref().map(|p|printing::plan(&p.buffer.text,false,&p.title,self.print_options))}
+        if let Some(d)=&self.markdown {Some(printing::plan_with(&d.text,true,"",self.print_options,self.page_settings))}
+        else {self.project.as_ref().map(|p|printing::plan_with(&p.buffer.text,false,&p.title,self.print_options,self.page_settings))}
     }
 
     fn draw_print(&mut self,ctx:&egui::Context) {
@@ -545,6 +628,7 @@ impl Desktop {
         egui::Window::new("인쇄 · PDF 출력").open(&mut keep).default_width(540.0).show(ctx,|ui|{
             ui.horizontal_wrapped(|ui|{
                 ui.label("A4 · 세로");
+                self.page_settings.controls(ui);
                 ui.checkbox(&mut self.print_options.numbered,"페이지 번호");
                 ui.checkbox(&mut self.print_options.color,"색상");
             });
@@ -577,14 +661,14 @@ impl Desktop {
                     let y=rect.top()+(row.y-row.size)*scale;
                     if row.code {
                         painter.rect_filled(egui::Rect::from_min_size(egui::pos2(x-3.0*scale,y-2.0*scale),
-                            egui::vec2((document::PAGE_WIDTH-row.x-document::MARGIN+3.0)*scale,(row.size+5.0)*scale)),0.0,Color32::from_rgb(240,242,247));
+                            egui::vec2((document::PAGE_WIDTH-row.x-plan.settings.right_pt()+3.0)*scale,(row.size+5.0)*scale)),0.0,Color32::from_rgb(240,242,247));
                     }
                     let color=Color32::from_rgb((row.color[0]*255.0) as u8,(row.color[1]*255.0) as u8,(row.color[2]*255.0) as u8);
                     painter.text(egui::pos2(x,y),egui::Align2::LEFT_TOP,&row.text,
                         egui::FontId::proportional(row.size*scale),color);
                 }
                 if plan.numbered {
-                    painter.text(egui::pos2(rect.center().x,rect.bottom()-27.0*scale),egui::Align2::CENTER_BOTTOM,
+                    painter.text(egui::pos2(rect.center().x,rect.bottom()-plan.settings.bottom_pt()/2.0*scale),egui::Align2::CENTER_BOTTOM,
                         format!("{} / {}",self.print_page+1,plan.pages.len()),egui::FontId::proportional(9.0*scale),Color32::GRAY);
                 }
             });
@@ -678,7 +762,7 @@ impl Desktop {
             ui.label(&self.status);
         });
         egui::CentralPanel::default().show(ctx, |ui| {
-            if let Some(d) = &mut self.markdown { d.draw(ui); }
+            if let Some(d) = &mut self.markdown { d.draw(ui,&mut self.page_settings); }
         });
         self.draw_print(ctx);
         if self.md_close {
@@ -703,7 +787,9 @@ impl Desktop {
     }
 
     fn draw(&mut self, ctx: &egui::Context) {
-        if self.markdown.is_some() { self.draw_markdown(ctx); return; }
+        let files=ctx.input_mut(|i|std::mem::take(&mut i.raw.dropped_files));
+        self.receive_file_drop(files);
+        if self.markdown.is_some() { self.draw_markdown(ctx); self.draw_file_drop(ctx); return; }
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close
             && self.project.as_ref().is_some_and(Project::dirty) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -844,9 +930,13 @@ impl Desktop {
         });
         egui::CentralPanel::default().show(ctx, |ui| {
             if let Some(p) = &mut self.project {
-                ui.heading(&p.title);
+                ui.horizontal_wrapped(|ui|{
+                    ui.heading(&p.title);
+                    if self.page_settings.controls(ui) {self.pending_selection=Some(self.selection);}
+                });
+                let settings=self.page_settings;
                 let full = p.buffer.text.clone();
-                let pages = if self.continuous { vec![0..full.len()] } else { document::measured_pages(ui,&full,false) };
+                let pages = if self.continuous { vec![0..full.len()] } else { document::measured_pages_with(ui,&full,false,settings) };
                 let mut jump = self.pending_selection.take();
                 if let Some((start,_)) = jump {
                     let at = char_to_byte(&full,start);
@@ -908,7 +998,7 @@ impl Desktop {
                     if continuous { editor(ui); }
                     else {
                         for (i,r) in pages.iter().enumerate() {
-                            document::paper(ui,i+1,pages.len(),|ui| {
+                            document::paper_with(ui,i+1,pages.len(),settings,|ui| {
                                 if i == active { editor(ui); }
                                 else {
                                     let job = manuscript_layout(&full[r.clone()],egui::TextStyle::Body.resolve(ui.style()),
@@ -928,7 +1018,7 @@ impl Desktop {
                         Err(e) => format!("편집 기록 오류: {e}"),
                     };
                     if !self.continuous {
-                        let updated = document::measured_pages(ui,&p.buffer.text,false);
+                        let updated = document::measured_pages_with(ui,&p.buffer.text,false,settings);
                         let at = char_to_byte(&p.buffer.text,self.selection.0);
                         let page = updated.iter().position(|r| at < r.end).unwrap_or(updated.len()-1);
                         if page != active || updated[page].start != pages[active].start {
@@ -947,6 +1037,7 @@ impl Desktop {
             }
         });
         self.draw_print(ctx);
+        self.draw_file_drop(ctx);
         if self.help {
             egui::Window::new("도움말").open(&mut self.help).show(ctx, |ui| {
                 ui.label("Ctrl/Cmd+N/O/S: 새 작품 / 열기 / 저장");
@@ -1078,18 +1169,45 @@ impl eframe::App for Desktop {
 }
 
 fn install_korean_font(ctx: &egui::Context) {
-    // Use the platform-installed Korean font rather than redistributing a font.
-    let windows = std::env::var_os("WINDIR").map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("C:/Windows")).join("Fonts/malgun.ttf");
-    let candidates = [windows, PathBuf::from("/System/Library/Fonts/AppleSDGothicNeo.ttc"),
-        PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")];
-    if let Some(bytes) = candidates.iter().find_map(|path| fs::read(path).ok()) {
-        let mut fonts = egui::FontDefinitions::default();
-        fonts.font_data.insert("korean-system".into(), egui::FontData::from_owned(bytes).into());
-        fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "korean-system".into());
-        fonts.families.entry(egui::FontFamily::Monospace).or_default().push("korean-system".into());
-        ctx.set_fonts(fonts);
+    // Use installed system fonts. Never package or redistribute font files.
+    let win=std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(||PathBuf::from("C:/Windows")).join("Fonts");
+    let choices=[
+        ("맑은 고딕",win.join("malgun.ttf")),
+        ("바탕",win.join("batang.ttc")),
+        ("Arial",win.join("arial.ttf")),
+        ("Times New Roman",win.join("times.ttf")),
+        ("Apple SD Gothic Neo",PathBuf::from("/System/Library/Fonts/AppleSDGothicNeo.ttc")),
+        ("AppleMyungjo",PathBuf::from("/System/Library/Fonts/Supplemental/AppleMyungjo.ttf")),
+        ("Noto Sans CJK",PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")),
+        ("Noto Serif CJK",PathBuf::from("/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc")),
+    ];
+    let mut fonts=egui::FontDefinitions::default();
+    let mut loaded=Vec::new();
+    for (name,path) in choices{
+        if let Ok(bytes)=fs::read(path){
+            let id=format!("repo-face:{name}");
+            fonts.font_data.insert(id.clone(),egui::FontData::from_owned(bytes).into());
+            loaded.push((name,id));
+        }
     }
+    if let Some((_,id))=loaded.iter().find(|(name,_)|["맑은 고딕","Apple SD Gothic Neo","Noto Sans CJK"].contains(name)){
+        fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0,id.clone());
+        fonts.families.entry(egui::FontFamily::Monospace).or_default().push(id.clone());
+    }
+    let fallback=fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default();
+    for (_,id) in loaded{
+        let mut family=vec![id.clone()];
+        family.extend(fallback.iter().filter(|f|*f!=&id).cloned());
+        fonts.families.insert(egui::FontFamily::Name(id.into()),family);
+    }
+    for path in [win.join("malgunbd.ttf"),PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc")]{
+        if let Ok(bytes)=fs::read(path){
+            fonts.font_data.insert("repo-bold".into(),egui::FontData::from_owned(bytes).into());
+            let mut family=vec!["repo-bold".to_owned()];family.extend(fallback.clone());
+            fonts.families.insert(egui::FontFamily::Name("repo-bold".into()),family);break;
+        }
+    }
+    ctx.set_fonts(fonts);
 }
 
 fn main() -> eframe::Result<()> {
@@ -1100,7 +1218,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1200.0, 800.0])
-            .with_min_inner_size([800.0, 480.0]),
+            .with_min_inner_size([800.0, 480.0]).with_drag_and_drop(true),
         ..Default::default()
     };
     eframe::run_native("repo · Rust Desktop Preview", options, Box::new(|cc| {
@@ -1141,6 +1259,36 @@ mod tests {
     fn journal_edits(desktop: &Desktop) -> i64 {
         let db = rusqlite::Connection::open(&desktop.project.as_ref().unwrap().layout.database).unwrap();
         db.query_row("SELECT COUNT(*) FROM repo_edit_journal", [], |row| row.get(0)).unwrap()
+    }
+
+    #[test]
+    fn dropped_md_opens_and_second_file_can_append_without_overwriting_sources() {
+        let root=gui_test_root("md-drop");
+        let a=root.join("a.MD");let b=root.join("b.md");let unsupported=root.join("x.txt");
+        fs::write(&a,"# A\n").unwrap();fs::write(&b,"# B\n").unwrap();fs::write(&unsupported,"text").unwrap();
+        let mut desktop=Desktop::default();
+        let ctx=egui::Context::default();
+        let frame=|d:&mut Desktop,path:PathBuf|{
+            let raw=egui::RawInput{dropped_files:vec![egui::DroppedFile{path:Some(path),..Default::default()}],
+                screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1200.0,800.0))),..Default::default()};
+            let _=ctx.run(raw,|ctx|d.draw(ctx));
+        };
+        frame(&mut desktop,a.clone());
+        assert_eq!(desktop.markdown.as_ref().unwrap().text,"# A\n");
+        frame(&mut desktop,b.clone());
+        assert_eq!(desktop.dropped_markdown.as_ref(),Some(&b));
+        desktop.resolve_file_drop(true);
+        assert_eq!(desktop.markdown.as_ref().unwrap().text,"# A\n\n# B\n");
+        assert_eq!(fs::read_to_string(&a).unwrap(),"# A\n");
+        assert_eq!(fs::read_to_string(&b).unwrap(),"# B\n");
+        frame(&mut desktop,b.clone());
+        desktop.resolve_file_drop(false);
+        assert!(desktop.drop_notice.is_some());
+        assert!(desktop.markdown.as_ref().unwrap().dirty());
+        desktop.drop_notice=None;
+        frame(&mut desktop,unsupported);
+        assert!(desktop.drop_notice.as_ref().unwrap().contains("지원하지 않는 파일"));
+        drop(desktop);fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
