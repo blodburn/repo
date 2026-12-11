@@ -71,6 +71,20 @@ fn parse(mut s:&str)->Vec<Run>{
 }
 fn visible(runs:&[Run])->String{runs.iter().map(|r|r.visible.as_str()).collect()}
 fn serialize(runs:&[Run])->String{runs.iter().map(|r|r.raw.as_str()).collect()}
+fn fragment(runs:&[Run],range:Range<usize>)->Vec<Run>{
+    let mut pos=0;let mut out=Vec::new();
+    for r in runs{
+        let n=r.visible.chars().count();let end=pos+n;
+        let a=range.start.max(pos);let b=range.end.min(end);
+        if a<b{
+            if a==pos&&b==end{out.push(r.clone());}
+            else{out.push(make(cut(&r.visible,a-pos,b-pos),r.mark.clone()));}
+        }
+        pos=end;
+    }
+    out
+}
+
 fn byte(s:&str,n:usize)->usize{s.char_indices().nth(n).map(|(i,_)|i).unwrap_or(s.len())}
 fn cut(s:&str,a:usize,b:usize)->&str{&s[byte(s,a)..byte(s,b)]}
 fn edited(runs:&[Run],new:&str)->Vec<Run>{
@@ -159,6 +173,7 @@ fn table_rows(text:&str,blocks:&[Block])->Vec<Option<TableRow>>{
 
 #[derive(Clone,Debug)]
 struct Field{span:Range<usize>,prefix:Option<String>,raw_code:bool,selection:Range<usize>}
+struct Piece{block:usize,part:usize,ranges:Vec<Range<usize>>,height:f32}
 #[derive(Default)]
 pub struct State{active:Option<Field>,font:usize,size:Option<f32>,session:u64}
 impl State{
@@ -181,12 +196,19 @@ impl State{
             }job.append(&r.visible,0.0,fmt);
         }job
     }
-    fn field(&mut self,ui:&mut egui::Ui,text:&str,span:Range<usize>,id:egui::Id,font:FontId,header:bool,raw_code:bool,prefix:Option<String>,width:f32,alignment:egui::Align,cell:bool)->Option<(Range<usize>,String)>{
+    pub fn invalidate(&mut self){self.active=None;self.session=self.session.wrapping_add(1);}
+    fn field(&mut self,ui:&mut egui::Ui,text:&str,span:Range<usize>,part:Range<usize>,id:egui::Id,font:FontId,header:bool,raw_code:bool,prefix:Option<String>,width:f32,alignment:egui::Align,cell:bool)->Option<(Range<usize>,String)>{
         let raw=&text[span.clone()];
         let runs=if raw_code{vec![Run{visible:raw.into(),raw:raw.into(),mark:Mark::Plain}]}else{parse(raw)};
-        let mut value=visible(&runs);
+        let all=visible(&runs);
+        let shown=fragment(&runs,part.clone());
+        let mut value=visible(&shown);
         let mut layouter=|ui:&egui::Ui,new:&str,w:f32|{
-            let mut job=if raw_code{document::code_layout(ui,new,"text")}else{self.job(ui,&edited(&runs,new),&font,header)};
+            let mut job=if raw_code{
+                let mut job=document::code_layout(ui,new,"text");
+                for s in &mut job.sections{s.format.font_id.size=font.size;}
+                job
+            }else{self.job(ui,&edited(&shown,new),&font,header)};
             job.wrap.max_width=w;
             ui.fonts(|fonts|fonts.layout_job(job))
         };
@@ -195,28 +217,46 @@ impl State{
             .horizontal_align(alignment).layouter(&mut layouter).show(ui);
         if output.response.has_focus(){
             let selection=output.cursor_range.map(|r|r.as_sorted_char_range()).unwrap_or(0..0);
-            self.active=Some(Field{span:span.clone(),prefix,raw_code,selection});
+            self.active=Some(Field{span:span.clone(),prefix,raw_code,selection:(part.start+selection.start)..(part.start+selection.end)});
         }
         if output.response.changed(){
-            if cell{value=value.replace('\r',"").replace('\n',"<br>");}
-            let new=if raw_code{value}else{serialize(&edited(&runs,&value))};
+            if cell{value=value.replace(['\r','\n']," ");}
+            let mut full=all;
+            let a=byte(&full,part.start);let b=byte(&full,part.end);
+            full.replace_range(a..b,&value);
+            let new=if raw_code{full}else{serialize(&edited(&runs,&full))};
             if let Some(active)=&mut self.active{active.span.end=span.start+new.len();}
             Some((span,new))
         }else{None}
     }
     fn toolbar(&mut self,ui:&mut egui::Ui,text:&str)->Option<(Range<usize>,String)>{
         let mut op=None;
+        let mut block_op=None;
+        let serif_available=ui.fonts(|f|f.definitions().families.contains_key(&FontFamily::Name("repo-serif".into())));
+        if self.font==2&&!serif_available{self.font=0;}
         ui.horizontal_wrapped(|ui|{
             egui::ComboBox::from_id_salt("md-font").selected_text(["기본 고딕","고정폭","명조"][self.font]).show_ui(ui,|ui|{
-                ui.selectable_value(&mut self.font,0,"기본 고딕");ui.selectable_value(&mut self.font,1,"고정폭");ui.selectable_value(&mut self.font,2,"명조");
+                ui.selectable_value(&mut self.font,0,"기본 고딕");ui.selectable_value(&mut self.font,1,"고정폭");ui.add_enabled_ui(serif_available,|ui|{ui.selectable_value(&mut self.font,2,"명조");});
             });
             let mut size=self.size.unwrap_or(15.0);
             if ui.add(egui::DragValue::new(&mut size).range(9.0..=28.0).suffix(" pt")).changed(){self.size=Some(size);}
             ui.separator();
+            for (label,kind) in [("본문",""),("제목 1","# "),("제목 2","## "),("제목 3","### "),("목록","- "),("인용","> ")]{
+                if ui.button(label).clicked(){block_op=Some(kind);}
+            }
             for (label,mark) in [("B",Mark::Bold),("I",Mark::Italic),("S",Mark::Strike),("Code",Mark::Code)]{
                 if ui.button(label).clicked(){op=Some(mark);}
             }
         });
+        if let (Some(prefix),Some(field))=(block_op,self.active.as_ref()){
+            if let Some(old)=&field.prefix{
+                let start=field.span.start.saturating_sub(old.len());
+                if !field.raw_code && field.span.start<=text.len() && text.is_char_boundary(start) && text.is_char_boundary(field.span.start) && &text[start..field.span.start]==old{
+                    let bom=if old.starts_with('\u{feff}'){"\u{feff}"}else{""};
+                    return Some((start..field.span.start,format!("{bom}{prefix}")));
+                }
+            }
+        }
         if let (Some(mark),Some(field))=(op,self.active.as_ref()){
             if !field.raw_code&&field.span.end<=text.len()&&text.is_char_boundary(field.span.start)&&text.is_char_boundary(field.span.end){
                 let runs=parse(&text[field.span.clone()]);let n=visible(&runs).chars().count();
@@ -227,37 +267,80 @@ impl State{
             }
         }None
     }
+    fn split(&self,ui:&egui::Ui,runs:&[Run],font:&FontId,header:bool,width:f32,capacity:f32)->Vec<(Range<usize>,f32)>{
+        use unicode_segmentation::UnicodeSegmentation;
+        let text=visible(runs);
+        let mut ends=vec![0];let mut chars=0;
+        for g in text.graphemes(true){chars+=g.chars().count();ends.push(chars);}
+        let measure=|a:usize,b:usize|{
+            let mut job=self.job(ui,&fragment(runs,a..b),font,header);
+            if job.text.is_empty(){job=egui::text::LayoutJob::simple(" ".into(),font.clone(),ui.visuals().text_color(),width.max(8.0));}
+            job.wrap.max_width=width.max(8.0);
+            ui.fonts(|f|f.layout_job(job).size().y.max(font.size+3.0))
+        };
+        if ends.len()==1{return vec![(0..0,measure(0,0))];}
+        let mut result=Vec::new();let mut at=0;
+        while at+1<ends.len(){
+            let mut lo=at+1;let mut hi=ends.len()-1;let mut best=at+1;
+            while lo<=hi{
+                let mid=lo+(hi-lo)/2;
+                if measure(ends[at],ends[mid])<=capacity{best=mid;lo=mid+1;}
+                else{hi=mid-1;}
+            }
+            result.push((ends[at]..ends[best],measure(ends[at],ends[best])));at=best;
+        }
+        result
+    }
     pub fn draw(&mut self,ui:&mut egui::Ui,text:&str,settings:PageSettings)->Option<String>{
         if let Some((range,value))=self.toolbar(ui,text){let mut next=text.to_owned();next.replace_range(range,&value);self.active=None;return Some(next);}
         let blocks=document::blocks(text);
         let tables=table_rows(text,&blocks);
         let width=settings.width();
-        let mut metrics=Vec::new();
+        let capacity=(settings.height()-12.0).max(40.0);
+        let mut pieces=Vec::<Piece>::new();
         for (i,b) in blocks.iter().enumerate(){
             if let Some(row)=&tables[i]{
-                if row.skip{metrics.push(0.0);continue;}
+                if row.skip{continue;}
                 let cw=width/row.cells.len().max(1) as f32;
-                let height=row.cells.iter().map(|c|measure(ui,&visible(&parse(&text[c.span.clone()])),self.font(false,0),cw-12.0)).fold(22.0_f32,f32::max)+12.0;
-                metrics.push(height);continue;
+                let parts:Vec<_>=row.cells.iter().map(|c|{
+                    let runs=parse(&text[c.span.clone()]);
+                    self.split(ui,&runs,&self.font(false,0),row.header,cw-10.0,capacity-14.0)
+                }).collect();
+                let count=parts.iter().map(Vec::len).max().unwrap_or(1);
+                for part in 0..count{
+                    let mut ranges=Vec::new();let mut height=20.0_f32;
+                    for p in &parts{
+                        if let Some((range,h))=p.get(part){ranges.push(range.clone());height=height.max(*h);}
+                        else{ranges.push(0..0);}
+                    }
+                    pieces.push(Piece{block:i,part,ranges,height:height+12.0});
+                }
+                continue;
             }
+            if matches!(b.kind,Kind::Fence(_)|Kind::Rule){pieces.push(Piece{block:i,part:0,ranges:vec![0..0],height:22.0});continue;}
             let (span,_,heading,code)=body(text,b);
-            let s=if code{text[span].to_owned()}else{visible(&parse(&text[span]))};
-            metrics.push(if matches!(b.kind,Kind::Fence(_)|Kind::Rule){22.0}else{measure(ui,&s,self.font(code,heading),width-20.0)+5.0});
+            let raw=&text[span];
+            let runs=if code{vec![Run{visible:raw.into(),raw:raw.into(),mark:Mark::Plain}]}else{parse(raw)};
+            let font=self.font(code,heading);
+            let content_width=if matches!(b.kind,Kind::List|Kind::Quote){width-24.0}else{width};
+            for (part,(range,h)) in self.split(ui,&runs,&font,heading>0,content_width-4.0,capacity-6.0).into_iter().enumerate(){
+                pieces.push(Piece{block:i,part,ranges:vec![range],height:h+5.0});
+            }
         }
         let mut pages=Vec::<Range<usize>>::new();let mut start=0;let mut height=0.0;
-        for (i,h) in metrics.iter().enumerate(){if height+*h>settings.height()-10.0&&i>start{pages.push(start..i);start=i;height=0.0;}height+=*h;}
-        pages.push(start..blocks.len());
+        for (i,p) in pieces.iter().enumerate(){if height+p.height>capacity&&i>start{pages.push(start..i);start=i;height=0.0;}height+=p.height;}
+        pages.push(start..pieces.len());
         let mut change=None;
         egui::ScrollArea::both().show(ui,|ui|{
             for (page,r) in pages.iter().enumerate(){
                 document::paper_with(ui,page+1,pages.len(),settings,|ui|{
                     ui.spacing_mut().item_spacing.y=0.0;
-                    for i in r.clone(){
-                        let b=&blocks[i];let id=egui::Id::new(("rich-md",self.session,i));
+                    for index in r.clone(){
+                        let piece=&pieces[index];let i=piece.block;
+                        let b=&blocks[i];let id=egui::Id::new(("rich-md",self.session,i,piece.part));
+                        let (rect,_)=ui.allocate_exact_size(egui::vec2(width,piece.height),egui::Sense::hover());
                         if let Some(row)=&tables[i]{
-                            if row.skip{continue;}
                             let cw=width/row.cells.len().max(1) as f32;
-                            let (rect,_)=ui.allocate_exact_size(egui::vec2(width,metrics[i]),egui::Sense::hover());
                             for (j,c) in row.cells.iter().enumerate(){
                                 let cell=egui::Rect::from_min_size(rect.min+egui::vec2(cw*j as f32,0.0),egui::vec2(cw,rect.height()));
                                 let fill=if row.header{ui.visuals().faint_bg_color}else{Color32::TRANSPARENT};
@@ -266,21 +349,26 @@ impl State{
                                 let inner=cell.shrink2(egui::vec2(5.0,5.0));
                                 let mut child=ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
                                 child.set_clip_rect(inner.intersect(ui.clip_rect()));
-                                if let Some(v)=self.field(&mut child,text,c.span.clone(),id.with(j),self.font(false,0),row.header,false,None,inner.width(),c.align,true){change=Some(v);}
+                                if piece.part>0&&piece.ranges[j].is_empty(){continue;}
+                                if let Some(v)=self.field(&mut child,text,c.span.clone(),piece.ranges[j].clone(),id.with(j),self.font(false,0),row.header,false,None,inner.width(),c.align,true){change=Some(v);}
                             }
                             continue;
                         }
-                        if let Kind::Fence(lang)=&b.kind{ui.label(RichText::new(format!("Code · {lang}")).monospace().weak());continue;}
-                        if matches!(b.kind,Kind::Rule){ui.separator();continue;}
+                        if let Kind::Fence(lang)=&b.kind{
+                            ui.painter().text(rect.left_top(),egui::Align2::LEFT_TOP,format!("Code · {lang}"),FontId::monospace(12.0),ui.visuals().weak_text_color());continue;
+                        }
+                        if matches!(b.kind,Kind::Rule){ui.painter().hline(rect.x_range(),rect.center().y,ui.visuals().widgets.noninteractive.bg_stroke);continue;}
                         let (span,prefix,heading,code)=body(text,b);
                         let font=self.font(code,heading);
-                        let label=if matches!(b.kind,Kind::List){if prefix.starts_with("-")||prefix.starts_with("*")||prefix.starts_with("+"){"•".to_owned()}else{prefix.trim().to_owned()}}else if matches!(b.kind,Kind::Quote){"│".into()}else{String::new()};
-                        ui.horizontal(|ui|{
-                            if !label.is_empty(){ui.label(label);}
-                            let w=ui.available_width();
-                            if let Some(v)=self.field(ui,text,span,id,font,heading>0,code,Some(prefix),w,egui::Align::Min,false){change=Some(v);}
-                        });
-                        ui.add_space(5.0);
+                        let label=if matches!(b.kind,Kind::List){if prefix.trim_start().starts_with(['-','*','+']){"•".to_owned()}else{prefix.trim().to_owned()}}else if matches!(b.kind,Kind::Quote){"│".into()}else{String::new()};
+                        let inner=if !label.is_empty(){
+                            if piece.part==0{ui.painter().text(rect.left_top(),egui::Align2::LEFT_TOP,label,font.clone(),ui.visuals().text_color());}
+                            egui::Rect::from_min_max(rect.min+egui::vec2(24.0,0.0),rect.max)
+                        }else{rect};
+                        if code{ui.painter().rect_filled(inner,0.0,ui.visuals().faint_bg_color);}
+                        let mut child=ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
+                        child.set_clip_rect(inner.intersect(ui.clip_rect()));
+                        if let Some(v)=self.field(&mut child,text,span,piece.ranges[0].clone(),id,font,heading>0,code,Some(prefix),inner.width(),egui::Align::Min,false){change=Some(v);}
                     }
                 });
             }
