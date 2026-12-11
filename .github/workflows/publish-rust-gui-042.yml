@@ -1,0 +1,81 @@
+name: Publish REPO Rust GUI v0.4.2
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-rust-gui-042.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: publish-repo-v042
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: v0.4.2
+      VERIFIED_SHA: 0f9a2f971c79babaaa5c5034cec8feca1bc4a560
+      RELEASE_SHA: f91e2832935faff1c9a1a5ca2f5f3b1a65b15ff4
+      CI_RUN: '48706333983'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check source and verified CI run
+        shell: bash
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$RELEASE_SHA" HEAD
+          test "$(git rev-parse "$RELEASE_SHA^{tree}")" = "$(git rev-parse "$VERIFIED_SHA^{tree}")"
+          gh run view "$CI_RUN" --repo "$GITHUB_REPOSITORY" --json headSha,conclusion,status > run.json
+          jq -e --arg sha "$VERIFIED_SHA" '.headSha == $sha and .conclusion == "success" and .status == "completed"' run.json
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already exists; refusing to overwrite."
+            exit 1
+          fi
+      - name: Download exact verified Windows and macOS binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/windows dist/macos
+          gh run download "$CI_RUN" --repo "$GITHUB_REPOSITORY" --name repo-desktop-preview-windows-2022 --dir dist/windows
+          gh run download "$CI_RUN" --repo "$GITHUB_REPOSITORY" --name repo-desktop-preview-macos-latest --dir dist/macos
+          (cd dist/windows && sha256sum -c repo-Rust-GUI-Windows-x64.exe.sha256)
+          (cd dist/macos && sha256sum -c repo-Rust-GUI-macOS.zip.sha256)
+          file dist/windows/repo-Rust-GUI-Windows-x64.exe
+          unzip -t dist/macos/repo-Rust-GUI-macOS.zip
+      - name: Publish release with all checked assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > notes.md <<'EOF'
+          # REPO v0.4.2 — Rust Desktop GUI
+          This release replaces the terminal-only download with a graphical Rust editor.
+          
+          ## Changes
+          - Scenario editor with SQLite journal, legacy metadata migration, object navigation, inline formatting and deletion recovery.
+          - Open, edit, append and save standalone Markdown files; code block recognition and basic formatting.
+          - A4 paged editing for Markdown and scenarios, plus continuous scenario editing.
+          - Print preview, PDF export, selected page ranges, optional page numbering, and explicit default-printer handoff.
+          
+          ## Downloads
+          - Windows x64: portable EXE.
+          - macOS ARM64: ZIP containing repo.app (ad-hoc signed, not notarized; not universal).
+          - SHA-256 checksum files for both packages.
+          
+          ## Verification and limitations
+          The binaries are from successful CI run 48706333983. Windows and macOS unit/build checks, Linux GUI smoke, and independent PDF rendering passed.
+          Native OS Korean IME, physical printer output, and real-world legacy project acceptance remain to be verified. Markdown is a basic editable subset, not full CommonMark/GFM or Word-compatible WYSIWYG. Editing and print page counts can differ. PDF uses a non-embedded Korean CID font. Direct printing depends on the installed PDF handler or system print queue. Use a copy of an existing project; do not edit it concurrently using a legacy editor.
+          Previous releases remain available.
+          EOF
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$RELEASE_SHA" --title "REPO v0.4.2 — Rust Desktop GUI" --notes-file notes.md --draft \
+            dist/windows/repo-Rust-GUI-Windows-x64.exe \
+            dist/windows/repo-Rust-GUI-Windows-x64.exe.sha256 \
+            dist/macos/repo-Rust-GUI-macOS.zip \
+            dist/macos/repo-Rust-GUI-macOS.zip.sha256
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets,isDraft > draft.json
+          jq -e '.isDraft == true and (.assets | length) == 4 and all(.assets[]; .size > 0)' draft.json
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url,tagName,isDraft,assets
