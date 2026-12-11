@@ -718,8 +718,17 @@ impl Desktop {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.md_close = true;
         }
-        let mut save = ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S));
-        if ctx.input_mut(|i|i.consume_key(Modifiers::COMMAND,Key::P)){self.begin_print();}
+        let composing=self.markdown.as_mut().is_some_and(|d|!d.source&&d.rich.filter_input(ctx));
+        let mut save = !composing && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S));
+        if !composing {
+            let redo=ctx.input_mut(|i|i.consume_key(Modifiers::COMMAND|Modifiers::SHIFT,Key::Z)
+                || i.consume_key(Modifiers::COMMAND,Key::U) || i.consume_key(Modifiers::COMMAND,Key::Y));
+            let undo=!redo&&ctx.input_mut(|i|i.consume_key(Modifiers::COMMAND,Key::Z));
+            if redo||undo{
+                if let Some(d)=&mut self.markdown{d.undo_with_focus(redo,ctx);}
+            }
+        }
+        if !composing && ctx.input_mut(|i|i.consume_key(Modifiers::COMMAND,Key::P)){self.begin_print();}
         let mut back = false;
         let mut append = false;
         let mut open = false;
@@ -732,8 +741,8 @@ impl Desktop {
                 if ui.button("저장 (Ctrl/Cmd+S)").clicked() { save = true; }
                 if ui.button("인쇄 / PDF").clicked() { self.begin_print(); }
                 if let Some(d) = &mut self.markdown {
-                    if ui.button("실행 취소").clicked() { d.undo(false); }
-                    if ui.button("다시 실행").clicked() { d.undo(true); }
+                    if ui.button("실행 취소 (Ctrl/Cmd+Z)").clicked() { d.undo_with_focus(false,ctx); }
+                    if ui.button("다시 실행 (Ctrl/Cmd+U)").clicked() { d.undo_with_focus(true,ctx); }
                 }
             });
         });
