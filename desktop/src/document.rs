@@ -481,6 +481,15 @@ impl Markdown {
     }
     pub fn undo(&mut self, redo: bool) {
         self.finish();self.rich.invalidate();
+        self.apply_history(redo);
+    }
+    pub fn undo_with_focus(&mut self,redo:bool,ctx:&egui::Context){
+        self.finish();
+        if if redo {self.redo.is_empty()} else {self.undo.is_empty()} {return;}
+        self.rich.restore_history_focus(ctx);
+        self.apply_history(redo);
+    }
+    fn apply_history(&mut self,redo:bool){
         let (from,to) = if redo { (&mut self.redo,&mut self.undo) } else { (&mut self.undo,&mut self.redo) };
         if let Some(previous) = from.pop() { to.push(std::mem::replace(&mut self.text,previous)); }
     }

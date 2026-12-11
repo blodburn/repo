@@ -113,3 +113,11 @@ The font preference is for the visual editor, not a font embedded in .md or PDF.
 Settings are currently session-local. Complex nested Markdown, cross-block
 selection, image layout, true Word-compatible rich editing and exact screen/PDF
 layout parity still require further work. Native drag/drop still needs acceptance.
+
+## Visual Markdown keyboard controls
+
+Arrow keys navigate across visible wrapped rows, paragraphs, table cells and page boundaries. Ctrl/Cmd+Z undoes document edits; Ctrl/Cmd+U, Ctrl/Cmd+Y or Ctrl/Cmd+Shift+Z redoes them. Enter splits a paragraph, leaves headings for normal body text, continues lists/quotes and indented code, and advances between table cells. Insert toggles INS/OVR; OVR replaces whole graphemes in the current editable field only, without overwriting structural boundaries. Native Korean composition is filtered until commit. Cross-field Shift selection and structural Backspace/Delete joins remain limited.
+
+## Shared visual editor for scenario and Markdown
+
+Scenario and Markdown now use the same visual page editor by default. The scenario adapter hides scene/dialogue/description/narration/note wrappers and displays explicit object names while retaining their original syntax and category in the existing TXT/SQLite persistence path. Scenario toolbar buttons change paragraph type. The source view remains available for compatibility and recovery. Direction keys, Insert and document history work through the shared visual surface. This does not yet provide full Word-equivalent cross-paragraph selection, structural deletion, or arbitrary rich formatting persisted in Markdown; native IME and real-project acceptance remain required.

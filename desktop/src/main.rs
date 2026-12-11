@@ -356,6 +356,7 @@ struct Desktop {
     dropped_markdown: Option<PathBuf>,
     drop_notice: Option<String>,
     page_settings: document::PageSettings,
+    scenario_rich: rich_markdown::State,
 }
 
 impl Desktop {
@@ -380,6 +381,7 @@ impl Desktop {
             "SQLite 복구본과 TXT가 다릅니다. TXT 백업 완료. 확인 후 저장하세요.".into()
         } else { "작품 열기 완료".into() };
         self.project = Some(project);
+        self.scenario_rich.invalidate();
         self.print_dialog=false;
         self.scenario_page = 0;
         self.selected = None;
@@ -718,8 +720,17 @@ impl Desktop {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.md_close = true;
         }
-        let mut save = ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S));
-        if ctx.input_mut(|i|i.consume_key(Modifiers::COMMAND,Key::P)){self.begin_print();}
+        let composing=self.markdown.as_mut().is_some_and(|d|!d.source&&d.rich.filter_input(ctx));
+        let mut save = !composing && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S));
+        if !composing {
+            let redo=ctx.input_mut(|i|i.consume_key(Modifiers::COMMAND|Modifiers::SHIFT,Key::Z)
+                || i.consume_key(Modifiers::COMMAND,Key::U) || i.consume_key(Modifiers::COMMAND,Key::Y));
+            let undo=!redo&&ctx.input_mut(|i|i.consume_key(Modifiers::COMMAND,Key::Z));
+            if redo||undo{
+                if let Some(d)=&mut self.markdown{d.undo_with_focus(redo,ctx);}
+            }
+        }
+        if !composing && ctx.input_mut(|i|i.consume_key(Modifiers::COMMAND,Key::P)){self.begin_print();}
         let mut back = false;
         let mut append = false;
         let mut open = false;
@@ -732,8 +743,8 @@ impl Desktop {
                 if ui.button("저장 (Ctrl/Cmd+S)").clicked() { save = true; }
                 if ui.button("인쇄 / PDF").clicked() { self.begin_print(); }
                 if let Some(d) = &mut self.markdown {
-                    if ui.button("실행 취소").clicked() { d.undo(false); }
-                    if ui.button("다시 실행").clicked() { d.undo(true); }
+                    if ui.button("실행 취소 (Ctrl/Cmd+Z)").clicked() { d.undo_with_focus(false,ctx); }
+                    if ui.button("다시 실행 (Ctrl/Cmd+U)").clicked() { d.undo_with_focus(true,ctx); }
                 }
             });
         });
@@ -798,8 +809,10 @@ impl Desktop {
         let editor_id = egui::Id::new("manuscript");
         let index_id = egui::Id::new("object-filter");
         let detail_id = egui::Id::new("details-focus");
-        let owns_focus = ctx.memory(|m| m.has_focus(editor_id)) && ctx.input(|i| i.focused);
-        let composing = ctx.input_mut(|input| self.manuscript_ime.filter(&mut input.events, owns_focus));
+        let owns_focus = (if self.continuous {ctx.memory(|m|m.has_focus(editor_id))}else{self.scenario_rich.owns_focus(ctx)}) && ctx.input(|i| i.focused);
+        let composing = if self.continuous {
+            ctx.input_mut(|input| self.manuscript_ime.filter(&mut input.events, owns_focus))
+        }else{self.scenario_rich.filter_input(ctx)};
         if !composing {
             let shortcut = |key| ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, key));
             if shortcut(Key::N) { self.open(true); }
@@ -809,8 +822,8 @@ impl Desktop {
             // Let egui TextEdit handle undo in the search and title fields. Only
             // the focused manuscript owns these journal-writing shortcuts.
             if owns_focus {
-                if shortcut(Key::Z) { self.undo(false); }
-                if shortcut(Key::U) { self.undo(true); }
+                if ctx.input_mut(|i|i.consume_key(Modifiers::COMMAND|Modifiers::SHIFT,Key::Z)) || shortcut(Key::U) || shortcut(Key::Y) { self.undo(true); }
+                else if shortcut(Key::Z) { self.undo(false); }
             }
             if shortcut(Key::G) { self.navigate_object(); }
             if shortcut(Key::T) { self.title_dialog = self.project.as_ref().map(|p| p.title.clone()); }
@@ -821,12 +834,13 @@ impl Desktop {
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1)) { self.help = !self.help; }
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F6)) {
                 self.pane = (self.pane + 1) % 3;
-                ctx.memory_mut(|m| m.request_focus([index_id, editor_id, detail_id][self.pane]));
+                if self.pane==1&&!self.continuous{self.pending_selection=Some(self.selection);}
+                else{ctx.memory_mut(|m| m.request_focus([index_id, editor_id, detail_id][self.pane]));}
             }
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
                 self.help = false; self.history = None; self.history_restore = None; self.preview = false;
                 self.title_dialog = None; self.confirm_save = false; self.confirm_close = false; self.pane = 1;
-                ctx.memory_mut(|m| m.request_focus(editor_id));
+                if self.continuous{ctx.memory_mut(|m|m.request_focus(editor_id));}else{self.pending_selection=Some(self.selection);}
             }
         }
 
@@ -836,8 +850,9 @@ impl Desktop {
                 if ui.button("새 작품").clicked() { self.open(true); }
                 if ui.button("작품 열기").clicked() { self.open(false); }
                 if ui.button("MD 열기").clicked() { self.pick_markdown(); }
-                if ui.button(if self.continuous { "A4 페이지" } else { "연속 편집" }).clicked() {
+                if ui.button(if self.continuous { "시각 편집" } else { "원본 소스" }).clicked() {
                     self.continuous = !self.continuous;
+                    self.scenario_rich.invalidate();
                     self.pending_selection = Some(self.selection);
                 }
                 ui.add_enabled_ui(self.project.is_some(), |ui| {
@@ -936,6 +951,14 @@ impl Desktop {
                 });
                 let settings=self.page_settings;
                 let full = p.buffer.text.clone();
+                if !self.continuous {
+                    if let Some(selection)=self.pending_selection.take(){self.scenario_rich.request_source_selection(selection);}
+                    if let Some(next)=self.scenario_rich.draw_scenario(ui,&full,settings){
+                        self.status=match p.edit(&next){Ok(())=>"SQLite 편집 기록 저장 · Ctrl/Cmd+S: TXT 저장".into(),Err(e)=>{self.scenario_rich.invalidate();format!("편집 기록 오류: {e}")}};
+                    }
+                    if let Some(selection)=self.scenario_rich.source_selection(ctx,&p.buffer.text){self.selection=selection;}
+                    return;
+                }
                 let pages = if self.continuous { vec![0..full.len()] } else { document::measured_pages_with(ui,&full,false,settings) };
                 let mut jump = self.pending_selection.take();
                 if let Some((start,_)) = jump {
@@ -1327,7 +1350,8 @@ mod tests {
             assert_eq!(journal_edits(&app), journal_before);
             assert_eq!(app.project.as_ref().unwrap().buffer.text, "원고 수정");
 
-            ctx.memory_mut(|m| m.request_focus(egui::Id::new("manuscript")));
+            app.pending_selection=Some((0,0));
+            gui_frame(&ctx,&mut app,6.5,Vec::new());
             gui_frame(&ctx, &mut app, 7.0, vec![command_key(Key::Z, mac)]);
             assert_eq!(app.project.as_ref().unwrap().buffer.text, "원고 초안");
             assert!(journal_edits(&app) > journal_before);
@@ -1338,6 +1362,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn scenario_visual_editor_edits_hidden_wrappers_and_journals_source(){
+        let root=gui_test_root("scenario-visual");
+        let mut app=Desktop::default();app.open_path(&root,true).unwrap();
+        app.project.as_mut().unwrap().edit("@@ [[장소:서울역]]으로 가자 @@\n# 다음 장면").unwrap();
+        app.pending_selection=Some((0,0));
+        let ctx=egui::Context::default();
+        gui_frame(&ctx,&mut app,0.0,Vec::new());
+        gui_frame(&ctx,&mut app,0.2,Vec::new());
+        assert!(app.scenario_rich.owns_focus(&ctx));
+        let end="@@ [[장소:서울역]]으로 가자".chars().count();
+        app.pending_selection=Some((end,end));
+        gui_frame(&ctx,&mut app,0.4,Vec::new());
+        gui_frame(&ctx,&mut app,0.6,vec![egui::Event::Text("!".into())]);
+        assert_eq!(app.project.as_ref().unwrap().buffer.text,"@@ [[장소:서울역]]으로 가자! @@\n# 다음 장면");
+        gui_frame(&ctx,&mut app,0.8,vec![command_key(Key::Z,false)]);
+        assert_eq!(app.project.as_ref().unwrap().buffer.text,"@@ [[장소:서울역]]으로 가자 @@\n# 다음 장면");
+        gui_frame(&ctx,&mut app,1.0,Vec::new());
+        gui_frame(&ctx,&mut app,1.2,vec![command_key(Key::U,false)]);
+        assert_eq!(app.project.as_ref().unwrap().buffer.text,"@@ [[장소:서울역]]으로 가자! @@\n# 다음 장면");
+        app.save_confirmed();
+        assert!(fs::read_to_string(root.join("script/main.txt")).unwrap().contains("[[장소:서울역]]"));
+        drop(app);fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn gui_replacing_the_project_dismisses_its_title_draft_and_writes_only_the_current_title() {
         let first = gui_test_root("title-first");
