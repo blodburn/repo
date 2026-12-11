@@ -808,7 +808,7 @@ impl Desktop {
             if let Some(p) = &mut self.project {
                 ui.heading(&p.title);
                 let full = p.buffer.text.clone();
-                let pages = if self.continuous { vec![0..full.len()] } else { document::pages(&full,false) };
+                let pages = if self.continuous { vec![0..full.len()] } else { document::measured_pages(ui,&full,false) };
                 let mut jump = self.pending_selection.take();
                 if let Some((start,_)) = jump {
                     let at = char_to_byte(&full,start);
@@ -854,7 +854,7 @@ impl Desktop {
                 let continuous = self.continuous;
                 let mut editor = |ui: &mut egui::Ui| {
                     let output = TextEdit::multiline(&mut text).id(editor_id)
-                        .desired_width(f32::INFINITY).desired_rows(if continuous {24} else {document::ROWS})
+                        .desired_width(f32::INFINITY).desired_rows(if continuous {24} else {1})
                         .font(egui::TextStyle::Body).layouter(&mut layouter).show(ui);
                     if let Some(range) = output.cursor_range {
                         self.selection = (offset+range.primary.ccursor.index,offset+range.secondary.ccursor.index);
@@ -890,7 +890,7 @@ impl Desktop {
                         Err(e) => format!("편집 기록 오류: {e}"),
                     };
                     if !self.continuous {
-                        let updated = document::pages(&p.buffer.text,false);
+                        let updated = document::measured_pages(ui,&p.buffer.text,false);
                         let at = char_to_byte(&p.buffer.text,self.selection.0);
                         let page = updated.iter().position(|r| at < r.end).unwrap_or(updated.len()-1);
                         if page != active || updated[page].start != pages[active].start {
