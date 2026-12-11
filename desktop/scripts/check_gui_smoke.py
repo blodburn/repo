@@ -38,3 +38,23 @@ info = subprocess.check_output(["pdfinfo", pdf], encoding="utf-8")
 assert re.search(r"^Pages:\s+3$", info, re.MULTILINE), info
 check_text("pdf", subprocess.check_output(["pdftotext", "-layout", pdf, "-"], encoding="utf-8"))
 print("PASS: PDF has 3 pages")
+
+# Both editor modes use the print plan rather than the legacy export layout.
+for name in ("scenario-print", "markdown-print"):
+    pdf = str(root / (name + ".pdf"))
+    info = subprocess.check_output(["pdfinfo", pdf], encoding="utf-8")
+    assert "A4" in info, info
+    text = subprocess.check_output(["pdftotext", "-layout", pdf, "-"], encoding="utf-8")
+    if name == "scenario-print":
+        check_text(name, text)
+    else:
+        normalized = "".join(text.split())
+        for expected in ("한글문서", "강조본문", "//keep_me", "fnmain(){}", "이어붙인문서"):
+            assert expected in normalized, (expected, text)
+        assert "**" not in text and "```" not in text
+        assert (root / "b.md").read_text(encoding="utf-8") == "## 이어붙인 문서\n"
+    assert re.search(r"1\s*/\s*\d+", text), (name, text)
+    subprocess.run(["pdftoppm", "-f", "1", "-l", "1", "-r", "96", "-png", pdf,
+                    str(root / name)], check=True)
+    assert (root / (name + "-1.png")).stat().st_size > 100
+    print(f"PASS: {name}, A4 PDF, page footer, extract and render")

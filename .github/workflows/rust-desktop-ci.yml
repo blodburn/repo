@@ -136,3 +136,12 @@ jobs:
           mkdir -p dist
           timeout 60s xvfb-run -a desktop/target/debug/repo-desktop --gui-smoke dist/gui-smoke
           python3 desktop/scripts/check_gui_smoke.py dist/gui-smoke
+      - name: Upload print validation samples
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: repo-print-validation
+          path: |
+            dist/gui-smoke/*-print.pdf
+            dist/gui-smoke/*-print-1.png
+          if-no-files-found: warn

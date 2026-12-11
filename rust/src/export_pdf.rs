@@ -97,6 +97,10 @@ pub fn generate_pdf(manuscript: &str, title: &str) -> Vec<u8> {
         body.push_str("ET\n");
         objects.push(stream(body.as_bytes()));
     }
+    serialize_pdf(objects)
+}
+
+fn serialize_pdf(objects: Vec<Vec<u8>>) -> Vec<u8> {
     let mut pdf = b"%PDF-1.5\n%\xE2\xE3\xCF\xD3\n".to_vec();
     let mut offsets = Vec::new();
     for (i, obj) in objects.iter().enumerate() {
@@ -113,6 +117,56 @@ pub fn generate_pdf(manuscript: &str, title: &str) -> Vec<u8> {
     }
     pdf.extend_from_slice(format!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes());
     pdf
+}
+
+
+// Print-mode rows are positioned by the caller on the common A4 paper plan.
+// The legacy terminal export remains unchanged.
+#[derive(Clone, Debug)]
+pub struct PrintRow {
+    pub text: String,
+    pub size: f32,
+    pub x: f32,
+    pub y: f32,
+    pub color: [f32; 3],
+    pub code: bool,
+}
+
+pub fn generate_print_pdf(pages: &[Vec<PrintRow>], numbered: bool) -> Vec<u8> {
+    let empty = vec![Vec::new()];
+    let pages = if pages.is_empty() { &empty[..] } else { pages };
+    let mut chars = pages.iter().flatten().flat_map(|row| row.text.chars()).collect::<BTreeSet<_>>();
+    if numbered { chars.extend("0123456789 /".chars()); }
+    let kids = (0..pages.len()).map(|i| format!("{} 0 R", 7+i*2)).collect::<Vec<_>>().join(" ");
+    let mut objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        format!("<< /Type /Pages /Kids [{kids}] /Count {} >>",pages.len()).into_bytes(),
+        b"<< /Type /Font /Subtype /Type0 /BaseFont /HYSMyeongJo-Medium /Encoding /UniKS-UTF16-H /DescendantFonts [4 0 R] /ToUnicode 6 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /CIDFontType0 /BaseFont /HYSMyeongJo-Medium /CIDSystemInfo << /Registry (Adobe) /Ordering (Korea1) /Supplement 2 >> /FontDescriptor 5 0 R /DW 1000 >>".to_vec(),
+        b"<< /Type /FontDescriptor /FontName /HYSMyeongJo-Medium /Flags 6 /FontBBox [-100 -250 1100 1000] /ItalicAngle 0 /Ascent 880 /Descent -120 /CapHeight 700 /StemV 80 >>".to_vec(),
+        stream(&unicode_cmap(&chars)),
+    ];
+    for (i, rows) in pages.iter().enumerate() {
+        let content_id=8+i*2;
+        objects.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595.28 841.89] /Resources << /Font << /F1 3 0 R >> >> /Contents {content_id} 0 R >>").into_bytes());
+        let mut body=String::new();
+        for row in rows {
+            let y=841.89-row.y;
+            if row.code {
+                writeln!(body,"q 0.94 0.95 0.97 rg {:.2} {:.2} {:.2} {:.2} re f Q",row.x-3.0,y-3.0,595.28-row.x-48.0+3.0,row.size+5.0).unwrap();
+            }
+            let hex=row.text.chars().map(hex_char).collect::<Vec<_>>().join("");
+            writeln!(body,"BT /F1 {:.2} Tf {:.3} {:.3} {:.3} rg 1 0 0 1 {:.2} {:.2} Tm <{hex}> Tj ET",row.size,row.color[0],row.color[1],row.color[2],row.x,y).unwrap();
+        }
+        if numbered {
+            let footer=format!("{} / {}",i+1,pages.len());
+            let hex=footer.chars().map(hex_char).collect::<Vec<_>>().join("");
+            let x=(595.28-footer.chars().count() as f32*9.0)/2.0;
+            writeln!(body,"BT /F1 9 Tf 0.4 0.4 0.4 rg 1 0 0 1 {x:.2} 27 Tm <{hex}> Tj ET").unwrap();
+        }
+        objects.push(stream(body.as_bytes()));
+    }
+    serialize_pdf(objects)
 }
 
 #[cfg(test)]

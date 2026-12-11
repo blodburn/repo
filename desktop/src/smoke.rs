@@ -115,6 +115,10 @@ impl Smoke {
                 for format in ["docx", "hwpx", "pdf", "txt"] {
                     self.desktop.export_path(format, &self.root.join(format!("export.{format}")))?;
                 }
+                self.desktop.begin_print();
+                let plan=self.desktop.print_plan().ok_or("scenario print plan missing")?;
+                super::printing::save_pdf(&plan,&self.root.join("scenario-print.pdf"))?;
+                self.desktop.print_dialog=false;
                 let guarded = self.root.join("export.txt");
                 let before = fs::read(&guarded).map_err(|e| e.to_string())?;
                 if self.desktop.export_path("txt", &guarded).is_ok()
@@ -131,6 +135,20 @@ impl Smoke {
                     return Err("saved project did not reopen cleanly".into());
                 }
                 self.desktop.update(ctx, frame);
+            }
+            6 => {
+                let a=self.root.join("a.md");
+                let b=self.root.join("b.md");
+                fs::write(&a,"# 한글 문서\n**강조 본문**\n\x60\x60\x60rust\n// keep_me\nfn main() {}\n\x60\x60\x60\n").map_err(|e|e.to_string())?;
+                fs::write(&b,"## 이어붙인 문서\n").map_err(|e|e.to_string())?;
+                self.desktop.open_markdown_path(&a)?;
+                self.desktop.markdown.as_mut().unwrap().append(&b)?;
+                self.desktop.begin_print();
+                let plan=self.desktop.print_plan().ok_or("Markdown print plan missing")?;
+                super::printing::save_pdf(&plan,&self.root.join("markdown-print.pdf"))?;
+                self.desktop.update(ctx,frame);
+                self.desktop.print_dialog=false;
+                self.desktop.markdown.as_mut().unwrap().save()?;
                 return Ok(true);
             }
             _ => unreachable!(),
@@ -143,6 +161,8 @@ impl Smoke {
 
 impl App for Smoke {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // eframe may call update again while the OS processes Close.
+        if self.result.lock().unwrap().is_some() { return; }
         let result = match self.step(ctx, frame) {
             Ok(false) => return,
             Ok(true) => Ok(()),
