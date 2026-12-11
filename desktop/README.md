@@ -113,3 +113,7 @@ The font preference is for the visual editor, not a font embedded in .md or PDF.
 Settings are currently session-local. Complex nested Markdown, cross-block
 selection, image layout, true Word-compatible rich editing and exact screen/PDF
 layout parity still require further work. Native drag/drop still needs acceptance.
+
+## Visual Markdown keyboard controls
+
+Arrow keys navigate across visible wrapped rows, paragraphs, table cells and page boundaries. Ctrl/Cmd+Z undoes document edits; Ctrl/Cmd+U, Ctrl/Cmd+Y or Ctrl/Cmd+Shift+Z redoes them. Enter splits a paragraph, leaves headings for normal body text, continues lists/quotes and indented code, and advances between table cells. Insert toggles INS/OVR; OVR replaces whole graphemes in the current editable field only, without overwriting structural boundaries. Native Korean composition is filtered until commit. Cross-field Shift selection and structural Backspace/Delete joins remain limited.
