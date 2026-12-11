@@ -10,6 +10,32 @@ pub const MARGIN: f32 = 48.0;
 pub const ROWS: usize = 38;
 const COLS: usize = 64;
 
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub struct PageSettings {pub top:f32,pub bottom:f32,pub left:f32,pub right:f32}
+impl Default for PageSettings {
+    fn default()->Self{Self{top:20.0,bottom:20.0,left:20.0,right:20.0}}
+}
+impl PageSettings {
+    fn pt(mm:f32)->f32{mm*72.0/25.4}
+    pub fn x(self)->f32{Self::pt(self.left)}
+    pub fn y(self)->f32{Self::pt(self.top)}
+    pub fn right_pt(self)->f32{Self::pt(self.right)}
+    pub fn bottom_pt(self)->f32{Self::pt(self.bottom)}
+    pub fn width(self)->f32{PAGE_WIDTH-self.x()-self.right_pt()}
+    pub fn height(self)->f32{PAGE_HEIGHT-self.y()-self.bottom_pt()}
+    pub fn controls(&mut self,ui:&mut egui::Ui)->bool{
+        let before=*self;
+        ui.menu_button("페이지 여백 (mm)",|ui|{
+            for (label,value) in [("위",&mut self.top),("아래",&mut self.bottom),("왼쪽",&mut self.left),("오른쪽",&mut self.right)]{
+                ui.horizontal(|ui|{ui.label(label);ui.add(egui::DragValue::new(value).range(5.0..=60.0).speed(0.5).suffix(" mm"));});
+            }
+            if ui.button("기본값 20 mm").clicked(){*self=Self::default();}
+        });
+        *self!=before
+    }
+}
+
+
 fn width(s: &str) -> usize {
     s.chars().map(|c| if c == '\t' { 4 } else if c.is_ascii() { 1 } else { 2 }).sum()
 }
@@ -116,6 +142,9 @@ pub fn pages(text: &str, markdown: bool) -> Vec<Range<usize>> {
 // byte ranges remain a lossless partition of the document, including CRLF.
 // Reserve space for footer and editor controls.
 pub fn measured_pages(ui:&egui::Ui,text:&str,markdown:bool)->Vec<Range<usize>> {
+    measured_pages_with(ui,text,markdown,PageSettings::default())
+}
+pub fn measured_pages_with(ui:&egui::Ui,text:&str,markdown:bool,settings:PageSettings)->Vec<Range<usize>> {
     let parsed=if markdown {blocks(text)}else{
         let mut offset=0;
         text.split_inclusive('\n').map(|line|{
@@ -123,7 +152,7 @@ pub fn measured_pages(ui:&egui::Ui,text:&str,markdown:bool)->Vec<Range<usize>> {
             Block{range,kind:Kind::Paragraph}
         }).collect()
     };
-    let capacity=PAGE_HEIGHT-2.0*MARGIN-48.0;
+    let capacity=settings.height()-32.0;
     let mut result=Vec::new();
     let mut start=0;
     let mut used=0.0;
@@ -136,7 +165,7 @@ pub fn measured_pages(ui:&egui::Ui,text:&str,markdown:bool)->Vec<Range<usize>> {
             _ if markdown=>egui::FontId::proportional(15.0),
             _=>egui::TextStyle::Body.resolve(ui.style()),
         };
-        let width=PAGE_WIDTH-2.0*MARGIN-12.0;
+        let width=settings.width()-12.0;
         let spacing=ui.spacing().item_spacing.y+if matches!(b.kind,Kind::Code(_)){8.0}else{0.0};
         let measure=|s:&str| ui.fonts(|fonts|{
             let job=egui::text::LayoutJob::simple(if s.is_empty(){" ".to_owned()}else{s.to_owned()},
@@ -179,18 +208,28 @@ pub fn measured_pages(ui:&egui::Ui,text:&str,markdown:bool)->Vec<Range<usize>> {
     result
 }
 
-pub fn paper(ui: &mut egui::Ui, number: usize, total: usize, draw: impl FnOnce(&mut egui::Ui)) {
-    let dark = ui.visuals().dark_mode;
-    let paper = if dark { Color32::from_gray(29) } else { Color32::WHITE };
-    egui::Frame::new().fill(paper).stroke(egui::Stroke::new(1.0_f32, ui.visuals().widgets.noninteractive.bg_stroke.color))
-        .inner_margin(egui::Margin::same(MARGIN as i8)).show(ui, |ui| {
-            ui.set_width(PAGE_WIDTH - MARGIN*2.0);
-            let top = ui.cursor().top();
-            draw(ui);
-            let body = ui.cursor().top() - top;
-            ui.add_space((PAGE_HEIGHT - MARGIN*2.0 - body - 18.0).max(0.0));
-            ui.vertical_centered(|ui| { ui.small(format!("{number} / {total}")); });
-        });
+pub fn paper(ui:&mut egui::Ui,number:usize,total:usize,draw:impl FnOnce(&mut egui::Ui)){
+    paper_with(ui,number,total,PageSettings::default(),draw);
+}
+
+pub fn paper_with(ui:&mut egui::Ui,number:usize,total:usize,settings:PageSettings,draw:impl FnOnce(&mut egui::Ui)){
+    // The paper allocation does not depend on child content. Clip the body
+    // to the configured rectangle, never allow it to resize the sheet.
+    let left=((ui.available_width()-PAGE_WIDTH)/2.0).max(0.0);
+    ui.horizontal(|ui|{
+        ui.add_space(left);
+        let (sheet,_)=ui.allocate_exact_size(egui::vec2(PAGE_WIDTH,PAGE_HEIGHT),egui::Sense::hover());
+        let color=if ui.visuals().dark_mode{Color32::from_gray(29)}else{Color32::WHITE};
+        ui.painter().rect_filled(sheet,0.0,color);
+        ui.painter().rect_stroke(sheet,0.0,egui::Stroke::new(1.0_f32,ui.visuals().widgets.noninteractive.bg_stroke.color),egui::StrokeKind::Inside);
+        let body=egui::Rect::from_min_size(sheet.min+egui::vec2(settings.x(),settings.y()),egui::vec2(settings.width(),settings.height()));
+        let mut child=ui.new_child(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)));
+        child.set_clip_rect(body.intersect(ui.clip_rect()));
+        child.set_width(body.width());
+        draw(&mut child);
+        ui.painter().text(egui::pos2(sheet.center().x,sheet.bottom()-settings.bottom_pt()/2.0),egui::Align2::CENTER_CENTER,
+            format!("{number} / {total}"),egui::FontId::proportional(11.0),ui.visuals().weak_text_color());
+    });
     ui.add_space(18.0);
 }
 
@@ -236,7 +275,7 @@ fn inline(ui: &egui::Ui, text: &str, size: f32, bold: bool, italic: bool) -> egu
 }
 
 // Lightweight display-only token coloring, not a compiler.
-fn code_layout(ui: &egui::Ui, line: &str, lang: &str) -> egui::text::LayoutJob {
+pub(crate) fn code_layout(ui: &egui::Ui, line: &str, lang: &str) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     let dark = ui.visuals().dark_mode;
     let plain = ui.visuals().text_color();
@@ -368,6 +407,7 @@ pub struct Markdown {
     redo: Vec<String>,
     pub source: bool,
     pub editing: Option<(Range<usize>,String)>,
+    pub rich: crate::rich_markdown::State,
 }
 
 impl Markdown {
@@ -377,7 +417,7 @@ impl Markdown {
             return Err("MD 파일을 선택하세요.".into());
         }
         let text = fs::read_to_string(&path).map_err(|e|e.to_string())?;
-        Ok(Self { path, disk:text.clone(), text, undo:Vec::new(), redo:Vec::new(), source:false, editing:None })
+        Ok(Self { path, disk:text.clone(), text, undo:Vec::new(), redo:Vec::new(), source:false, editing:None, rich:Default::default() })
     }
     pub fn dirty(&self) -> bool { self.text != self.disk || self.editing.as_ref().is_some_and(|(r,s)| &self.text[r.clone()] != s.as_str()) }
     pub fn change(&mut self, next: String) {
@@ -415,69 +455,25 @@ impl Markdown {
         self.disk = self.text.clone();
         Ok(())
     }
-    pub fn draw(&mut self, ui: &mut egui::Ui) {
-        let mut switch = false;
-        ui.horizontal(|ui| {
+    pub fn draw(&mut self, ui: &mut egui::Ui, settings:&mut PageSettings) {
+        ui.horizontal_wrapped(|ui|{
             ui.heading(self.path.file_name().unwrap_or_default().to_string_lossy());
-            if ui.button(if self.source { "서식 편집" } else { "Markdown 소스" }).clicked() { switch = true; }
-            if ui.button("문단 추가").clicked() {
-                self.finish();
-                let mut next = self.text.clone();
-                if !next.ends_with('\n') && !next.is_empty() { next.push('\n'); }
-                let at = next.len(); next.push('\n'); self.change(next);
-                self.editing = Some((at..at+1,"\n".into()));
-                self.source = false;
+            settings.controls(ui);
+            if ui.button(if self.source {"서식 편집"}else{"MD 소스"}).clicked(){
+                self.finish();self.source=!self.source;
             }
         });
-        if switch { self.finish(); self.source = !self.source; }
-        if self.source {
-            let mut next = self.text.clone();
-            egui::ScrollArea::both().show(ui, |ui| {
-                if ui.add(TextEdit::multiline(&mut next).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY).desired_rows(30)).changed() { self.change(next); }
+        if self.source{
+            let mut next=self.text.clone();
+            egui::ScrollArea::both().show(ui,|ui|{
+                if ui.add(TextEdit::multiline(&mut next).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY).desired_rows(30)).changed(){self.change(next);}
             });
             return;
         }
-        let pg = measured_pages(ui,&self.text,true);
-        let parsed = blocks(&self.text);
-        let mut begin = None;
-        let mut finish = false;
-        let mut cancel = false;
-        egui::ScrollArea::both().show(ui, |ui| {
-            for (i,r) in pg.iter().enumerate() {
-                paper(ui,i+1,pg.len(),|ui| {
-                    for block in &parsed {
-                        let a = r.start.max(block.range.start);
-                        let b = r.end.min(block.range.end);
-                        if a >= b && !(self.text.is_empty() && a==0 && b==0) { continue; }
-                        let span = a..b;
-                        if let Some((selected,draft)) = &mut self.editing {
-                            if *selected == span {
-                                if !matches!(block.kind, Kind::Fence(_) | Kind::Code(_)) {
-                                    ui.horizontal_wrapped(|ui| {
-                                        for (label,kind) in [("제목 1","H1"),("제목 2","H2"),("제목 3","H3"),("굵게","B"),("기울임","I"),("목록","List"),("인용","Quote"),("코드","Code")] {
-                                            if ui.small_button(label).clicked() { format_line(draft,kind); }
-                                        }
-                                    });
-                                }
-                                ui.add(TextEdit::multiline(draft).desired_width(f32::INFINITY).desired_rows(2));
-                                ui.horizontal(|ui| {
-                                    if ui.button("적용").clicked() { finish=true; }
-                                    if ui.button("취소").clicked() { cancel=true; }
-                                });
-                                continue;
-                            }
-                        }
-                        if render_block(ui,&self.text[span.clone()],&block.kind) && self.editing.is_none() {
-                            begin = Some((span.clone(),self.text[span].to_owned()));
-                        }
-                    }
-                });
-            }
-        });
-        if finish { self.finish(); }
-        if cancel { self.editing=None; }
-        if let Some(b) = begin { self.editing=Some(b); }
+        let next=self.rich.draw(ui,&self.text,*settings);
+        if let Some(next)=next{self.change(next);}
     }
+
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
