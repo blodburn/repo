@@ -161,6 +161,8 @@ impl Smoke {
 
 impl App for Smoke {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // eframe may call update again while the OS processes Close.
+        if self.result.lock().unwrap().is_some() { return; }
         let result = match self.step(ctx, frame) {
             Ok(false) => return,
             Ok(true) => Ok(()),
