@@ -2,7 +2,9 @@
 //! Unchanged source is kept byte-for-byte. Only edited spans are encoded.
 use crate::document::{self,Block,Kind,PageSettings};
 use eframe::egui::{self,Color32,FontId,FontFamily,TextEdit};
-use std::ops::Range;
+use std::{ops::Range,sync::Arc};
+use unicode_segmentation::UnicodeSegmentation;
+use egui::{Key,Event,Modifiers};
 
 #[derive(Clone,Debug,PartialEq,Eq)]
 enum Mark{Plain,Bold,Italic,Strike,Code,Link(String)}
@@ -174,8 +176,118 @@ fn table_rows(text:&str,blocks:&[Block])->Vec<Option<TableRow>>{
 #[derive(Clone,Debug)]
 struct Field{span:Range<usize>,prefix:Option<String>,raw_code:bool,selection:Range<usize>}
 struct Piece{block:usize,part:usize,ranges:Vec<Range<usize>>,height:f32}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct Slot{block:usize,part:usize,cell:Option<usize>}
+#[derive(Clone)]
+struct NavField{
+    slot:Slot,id:egui::Id,span:Range<usize>,part:Range<usize>,
+    prefix:Option<String>,code:bool,galley:Arc<egui::Galley>,origin:egui::Pos2,
+    selection:Option<egui::text::CursorRange>,
+}
+#[derive(Clone,Copy)]
+struct Focus{slot:Slot,offset:usize}
 #[derive(Default)]
-pub struct State{active:Option<Field>,font:usize,face:Option<String>,size:Option<f32>,session:u64}
+pub struct State{
+    active:Option<Field>,font:usize,face:Option<String>,size:Option<f32>,session:u64,
+    fields:Vec<NavField>,next_fields:Vec<NavField>,focus:Option<Focus>,goal_x:Option<f32>,
+    pub overwrite:bool,ime:crate::ManuscriptIme,
+}
+
+fn grapheme_step(s:&str,at:usize,forward:bool)->usize{
+    let mut ends=vec![0];let mut pos=0;
+    for g in s.graphemes(true){pos+=g.chars().count();ends.push(pos);}
+    if forward{ends.into_iter().find(|n|*n>at).unwrap_or(pos)}
+    else{ends.into_iter().rev().find(|n|*n<at).unwrap_or(0)}
+}
+
+fn set_cursor(ctx:&egui::Context,id:egui::Id,primary:usize,secondary:usize){
+    let mut state=TextEdit::load_state(ctx,id).unwrap_or_default();
+    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+        egui::text::CCursor::new(primary),egui::text::CCursor::new(secondary))));
+    state.store(ctx,id);
+    ctx.memory_mut(|m|m.request_focus(id));
+}
+
+fn enter_edit(text:&str,span:Range<usize>,selection:Range<usize>,prefix:&str,code:bool)->(Range<usize>,String,usize){
+    let raw=&text[span.clone()];
+    let runs=if code{vec![Run{visible:raw.into(),raw:raw.into(),mark:Mark::Plain}]}else{parse(raw)};
+    let visible=visible(&runs);let n=visible.chars().count();
+    let a=selection.start.min(n);let b=selection.end.max(a).min(n);
+    let left=if code{cut(&visible,0,a).to_owned()}else{serialize(&fragment(&runs,0..a))};
+    let right=if code{cut(&visible,b,n).to_owned()}else{serialize(&fragment(&runs,b..n))};
+    let eol=if text.contains("\r\n"){"\r\n"}else{"\n"};
+    let plain_prefix=prefix.trim_start_matches('\u{feff}');
+    let trimmed=plain_prefix.trim_start();
+    let list=trimmed.starts_with("- ")||trimmed.starts_with("* ")||trimmed.starts_with("+ ")||
+        trimmed.split_once(". ").is_some_and(|(s,_)|!s.is_empty()&&s.bytes().all(|b|b.is_ascii_digit()));
+    if list&&left.is_empty()&&right.is_empty(){
+        let start=span.start.saturating_sub(plain_prefix.len());
+        return(start..span.end,String::new(),0);
+    }
+    // Heading -> body. Paragraph -> new paragraph. Code/list/quote retain context.
+    let (separator,following,advance)=if code{
+        let indent:String=left.chars().take_while(|c|*c==' '||*c=='\t').collect();
+        (eol.to_owned(),indent,1)
+    }else if list||trimmed.starts_with("> "){
+        let next=if list{
+            if let Some((num,_))=trimmed.split_once(". "){
+                if let Ok(n)=num.parse::<usize>(){format!("{}{}. ",&plain_prefix[..plain_prefix.len()-trimmed.len()],n.saturating_add(1))}
+                else{plain_prefix.to_owned()}
+            }else{plain_prefix.to_owned()}
+        }else{plain_prefix.to_owned()};
+        (eol.to_owned(),next,1)
+    }else if trimmed.starts_with('#'){
+        (eol.to_owned(),String::new(),1)
+    }else{(format!("{eol}{eol}"),String::new(),2)};
+    let mut replacement=format!("{left}{separator}{following}{right}");
+    // A terminal empty paragraph needs its own editable line, even at EOF.
+    if span.end==text.len()&&right.is_empty(){replacement.push_str(eol);}
+    (span,replacement,advance)
+}
+
+fn navigate(fields:&[NavField],index:usize,cursor:egui::text::Cursor,key:Key,goal_x:Option<f32>)->Option<(usize,usize,Option<f32>)>{
+    let f=fields.get(index)?;
+    let len=f.part.end-f.part.start;
+    let at=cursor.ccursor.index.min(len);
+    let vertical=matches!(key,Key::ArrowUp|Key::ArrowDown);
+    if vertical{
+        let down=key==Key::ArrowDown;
+        let x=goal_x.unwrap_or(f.origin.x+f.galley.pos_from_cursor(&cursor).center().x);
+        let row=cursor.rcursor.row;
+        if (!down&&row>0)||(down&&row+1<f.galley.rows.len()){
+            let row=if down{row+1}else{row-1};
+            let y=f.galley.rows[row].rect.center().y;
+            let target=f.galley.cursor_from_pos(egui::vec2(x-f.origin.x,y));
+            return Some((index,target.ccursor.index.min(len),Some(x)));
+        }
+        let different=|other:&NavField|other.slot.block!=f.slot.block||other.slot.part!=f.slot.part;
+        let adjacent=if down{(index+1..fields.len()).find(|i|different(&fields[*i]))}
+            else{(0..index).rev().find(|i|different(&fields[*i]))}?;
+        let slot=fields[adjacent].slot;
+        let target=fields.iter().enumerate().filter(|(_,g)|g.slot.block==slot.block&&g.slot.part==slot.part)
+            .min_by(|(_,a),(_,b)|{
+                let dist=|g:&NavField|{
+                    let min=g.origin.x;let max=min+g.galley.rect.width();
+                    if x<min{min-x}else if x>max{x-max}else{0.0}
+                };
+                dist(a).total_cmp(&dist(b)).then_with(||(a.slot.cell!=f.slot.cell).cmp(&(b.slot.cell!=f.slot.cell)))
+            }).map(|(i,_)|i).unwrap_or(adjacent);
+        let g=&fields[target];
+        let y=if down{g.galley.rows.first()}else{g.galley.rows.last()}.map(|r|r.rect.center().y).unwrap_or(0.0);
+        let c=g.galley.cursor_from_pos(egui::vec2(x-g.origin.x,y));
+        return Some((target,c.ccursor.index.min(g.part.end-g.part.start),Some(x)));
+    }
+    if key==Key::ArrowLeft{
+        if at>0{return Some((index,grapheme_step(&f.galley.job.text,at,false),None));}
+        let j=index.checked_sub(1)?;return Some((j,fields[j].part.end-fields[j].part.start,None));
+    }
+    if key==Key::ArrowRight{
+        if at<len{return Some((index,grapheme_step(&f.galley.job.text,at,true),None));}
+        if index+1<fields.len(){return Some((index+1,0,None));}
+    }
+    None
+}
+
 impl State{
     fn font(&self,code:bool,heading:usize)->FontId{
         let size=self.size.unwrap_or(15.0)+if heading>0{(7.0-heading as f32).max(1.0)*1.7}else{0.0};
@@ -198,13 +310,42 @@ impl State{
             }job.append(&r.visible,0.0,fmt);
         }job
     }
-    pub fn invalidate(&mut self){self.active=None;self.session=self.session.wrapping_add(1);}
-    fn field(&mut self,ui:&mut egui::Ui,text:&str,span:Range<usize>,part:Range<usize>,id:egui::Id,font:FontId,header:bool,raw_code:bool,prefix:Option<String>,width:f32,alignment:egui::Align,cell:bool)->Option<(Range<usize>,String)>{
+    pub fn invalidate(&mut self){self.active=None;self.fields.clear();self.next_fields.clear();self.focus=None;self.goal_x=None;self.ime=Default::default();self.session=self.session.wrapping_add(1);}
+    pub fn filter_input(&mut self,ctx:&egui::Context)->bool{
+        let owns=ctx.memory(|m|self.fields.iter().any(|f|m.has_focus(f.id)));
+        ctx.input_mut(|i|self.ime.filter(&mut i.events,owns))
+    }
+    pub fn restore_history_focus(&mut self,ctx:&egui::Context){
+        let target=self.fields.iter().find(|f|ctx.memory(|m|m.has_focus(f.id))).map(|f|Focus{slot:f.slot,offset:f.part.start+f.selection.map(|s|s.primary.ccursor.index).unwrap_or(0)});
+        self.invalidate();self.focus=target;
+    }
+    fn field(&mut self,ui:&mut egui::Ui,text:&str,span:Range<usize>,part:Range<usize>,id:egui::Id,slot:Slot,font:FontId,header:bool,raw_code:bool,prefix:Option<String>,width:f32,alignment:egui::Align,cell:bool)->Option<(Range<usize>,String)>{
         let raw=&text[span.clone()];
         let runs=if raw_code{vec![Run{visible:raw.into(),raw:raw.into(),mark:Mark::Plain}]}else{parse(raw)};
         let all=visible(&runs);
         let shown=fragment(&runs,part.clone());
         let mut value=visible(&shown);
+        let target=self.focus.filter(|f|f.slot==slot);
+        if let Some(f)=target{
+            let at=f.offset.saturating_sub(part.start).min(value.chars().count());
+            set_cursor(ui.ctx(),id,at,at);
+            self.focus=None;
+        }
+        // OVR replaces whole graphemes, not bytes. IME preedit is filtered
+        // before reaching this widget; only committed text enters here.
+        if self.overwrite && ui.ctx().memory(|m|m.has_focus(id)){
+            let amount=ui.input(|i|i.events.iter().filter_map(|e|if let Event::Text(s)=e{Some(s.graphemes(true).count())}else{None}).sum::<usize>());
+            if amount>0{
+                if let Some(prev)=self.fields.iter().find(|f|f.id==id).and_then(|f|f.selection){
+                    if prev.primary.ccursor.index==prev.secondary.ccursor.index{
+                        let start=prev.primary.ccursor.index.min(value.chars().count());
+                        let mut end=start;
+                        for _ in 0..amount{end=grapheme_step(&value,end,true);}
+                        set_cursor(ui.ctx(),id,end,start);
+                    }
+                }
+            }
+        }
         let mut layouter=|ui:&egui::Ui,new:&str,w:f32|{
             let mut job=if raw_code{
                 let mut job=document::code_layout(ui,new,"text");
@@ -217,6 +358,13 @@ impl State{
         let output=TextEdit::multiline(&mut value).id(id).font(font.clone()).frame(false)
             .margin(egui::Margin::same(0)).desired_rows(1).desired_width(width.max(8.0))
             .horizontal_align(alignment).layouter(&mut layouter).show(ui);
+        if target.is_some(){
+            if let Some(range)=output.cursor_range{
+                ui.scroll_to_rect(output.galley.pos_from_cursor(&range.primary).translate(output.galley_pos.to_vec2()),Some(egui::Align::Center));
+            }else{ui.scroll_to_rect(output.response.rect,Some(egui::Align::Center));}
+        }
+        self.next_fields.push(NavField{slot,id,span:span.clone(),part:part.clone(),prefix:prefix.clone(),code:raw_code,
+            galley:output.galley.clone(),origin:output.galley_pos,selection:output.cursor_range});
         if output.response.has_focus(){
             let selection=output.cursor_range.map(|r|r.as_sorted_char_range()).unwrap_or(0..0);
             self.active=Some(Field{span:span.clone(),prefix,raw_code,selection:(part.start+selection.start)..(part.start+selection.end)});
@@ -226,7 +374,22 @@ impl State{
             let mut full=all;
             let a=byte(&full,part.start);let b=byte(&full,part.end);
             full.replace_range(a..b,&value);
-            let new=if raw_code{full}else{serialize(&edited(&runs,&full))};
+            // Pasted multi-line text must not wrap multiple paragraphs inside
+            // a single emphasis marker. Split the serialized runs per line.
+            let new=if raw_code{full}else if full.contains('\n'){
+                let result=edited(&runs,&full);
+                let mut lines=vec![String::new()];
+                for run in result{
+                    let segments:Vec<_>=run.visible.split('\n').collect();
+                    if segments.len()==1{lines.last_mut().unwrap().push_str(&run.raw);}
+                    else{for (i,segment) in segments.iter().enumerate(){
+                        if i>0{lines.push(String::new());}
+                        lines.last_mut().unwrap().push_str(&encode(segment,&run.mark));
+                    }}
+                }
+                let eol=if text.contains("\r\n"){"\r\n"}else{"\n"};
+                lines.join(eol)
+            }else{serialize(&edited(&runs,&full))};
             if let Some(active)=&mut self.active{active.span.end=span.start+new.len();}
             Some((span,new))
         }else{None}
@@ -247,6 +410,8 @@ impl State{
             });
             let mut size=self.size.unwrap_or(15.0);
             if ui.add(egui::DragValue::new(&mut size).range(9.0..=28.0).suffix(" pt")).changed(){self.size=Some(size);}
+            ui.separator();
+            if ui.button(if self.overwrite{"OVR · 덮어쓰기"}else{"INS · 삽입"}).on_hover_text("Insert: 삽입 / 덮어쓰기 전환").clicked(){self.overwrite=!self.overwrite;}
             ui.separator();
             for (label,kind) in [("본문",""),("제목 1","# "),("제목 2","## "),("제목 3","### "),("목록","- "),("인용","> ")]{
                 if ui.button(label).clicked(){block_op=Some(kind);}
@@ -300,9 +465,75 @@ impl State{
         }
         result
     }
+    fn keyboard(&mut self,ui:&mut egui::Ui,text:&str)->Option<String>{
+        let index=self.fields.iter().position(|f|ui.memory(|m|m.has_focus(f.id)))?;
+        let field=self.fields[index].clone();
+        let cursor=field.selection.unwrap_or_else(||{
+            let c=field.galley.end();
+            egui::text::CursorRange{primary:c,secondary:c}
+        });
+        let mut pressed=Vec::new();
+        ui.input_mut(|i|{
+            i.events.retain(|event|{
+                if let Event::Key{key,pressed:true,modifiers,repeat,..}=event{
+                    if *modifiers==Modifiers::NONE && matches!(key,Key::ArrowUp|Key::ArrowDown|Key::ArrowLeft|Key::ArrowRight|Key::Insert|Key::Enter){
+                        if *key!=Key::Insert||!*repeat{pressed.push(*key);}
+                        return false;
+                    }
+                }true
+            });
+        });
+        let mut current=index;
+        let mut cur=cursor.primary;
+        let mut anchor=cursor.secondary;
+        for key in pressed{
+            if key==Key::Insert{self.overwrite=!self.overwrite;continue;}
+            let f=&self.fields[current];
+            if key==Key::Enter{
+                if f.slot.cell.is_some(){
+                    // Enter in a table cell moves to the next editable cell,
+                    // never injects a newline that breaks the pipe-table row.
+                    if let Some(g)=self.fields.get(current+1){self.focus=Some(Focus{slot:g.slot,offset:g.part.start});}
+                    continue;
+                }
+                if f.span.end>text.len()||!text.is_char_boundary(f.span.start)||!text.is_char_boundary(f.span.end){continue;}
+                let a=f.part.start+cur.ccursor.index.min(anchor.ccursor.index);
+                let b=f.part.start+cur.ccursor.index.max(anchor.ccursor.index);
+                let (range,replacement,advance)=enter_edit(text,f.span.clone(),a..b,f.prefix.as_deref().unwrap_or(""),f.code);
+                let mut next=text.to_owned();next.replace_range(range,&replacement);
+                self.focus=Some(Focus{slot:Slot{block:f.slot.block+advance,part:0,cell:None},offset:0});
+                self.active=None;self.goal_x=None;
+                ui.ctx().request_repaint();
+                return Some(next);
+            }
+            let moved=if matches!(key,Key::ArrowLeft|Key::ArrowRight)&&cur.ccursor.index!=anchor.ccursor.index{
+                let at=if key==Key::ArrowLeft{cur.ccursor.index.min(anchor.ccursor.index)}else{cur.ccursor.index.max(anchor.ccursor.index)};
+                Some((current,at,None))
+            }else{navigate(&self.fields,current,cur,key,self.goal_x)};
+            if let Some((j,at,x))=moved{
+                current=j;let g=&self.fields[j];
+                cur=g.galley.from_ccursor(egui::text::CCursor::new(at));anchor=cur;
+                self.goal_x=x;
+                self.focus=Some(Focus{slot:g.slot,offset:g.part.start+at});
+            }
+        }
+        // Apply focus before widgets draw. This also permits typing immediately
+        // after a boundary crossing, rather than losing the next key event.
+        if let Some(target)=self.focus{
+            if let Some(g)=self.fields.iter().find(|g|g.slot==target.slot){
+                let at=target.offset.saturating_sub(g.part.start).min(g.part.end-g.part.start);
+                set_cursor(ui.ctx(),g.id,at,at);
+            }
+        }
+        None
+    }
     pub fn draw(&mut self,ui:&mut egui::Ui,text:&str,settings:PageSettings)->Option<String>{
+        if let Some(next)=self.keyboard(ui,text){return Some(next);}
+        self.next_fields.clear();
+
         if let Some((range,value))=self.toolbar(ui,text){let mut next=text.to_owned();next.replace_range(range,&value);self.active=None;return Some(next);}
-        let blocks=document::blocks(text);
+        let mut blocks=document::blocks(text);
+        if text.ends_with('\n') {blocks.push(Block{range:text.len()..text.len(),kind:Kind::Blank});}
         let tables=table_rows(text,&blocks);
         let width=settings.width();
         let capacity=(settings.height()-12.0).max(40.0);
@@ -359,7 +590,7 @@ impl State{
                                 let mut child=ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
                                 child.set_clip_rect(inner.intersect(ui.clip_rect()));
                                 if piece.part>0&&piece.ranges[j].is_empty(){continue;}
-                                if let Some(v)=self.field(&mut child,text,c.span.clone(),piece.ranges[j].clone(),id.with(j),self.font(false,0),row.header,false,None,inner.width(),c.align,true){change=Some(v);}
+                                if let Some(v)=self.field(&mut child,text,c.span.clone(),piece.ranges[j].clone(),id.with(j),Slot{block:i,part:piece.part,cell:Some(j)},self.font(false,0),row.header,false,None,inner.width(),c.align,true){change=Some(v);}
                             }
                             continue;
                         }
@@ -377,11 +608,12 @@ impl State{
                         if code{ui.painter().rect_filled(inner,0.0,ui.visuals().faint_bg_color);}
                         let mut child=ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
                         child.set_clip_rect(inner.intersect(ui.clip_rect()));
-                        if let Some(v)=self.field(&mut child,text,span,piece.ranges[0].clone(),id,font,heading>0,code,Some(prefix),inner.width(),egui::Align::Min,false){change=Some(v);}
+                        if let Some(v)=self.field(&mut child,text,span,piece.ranges[0].clone(),id,Slot{block:i,part:piece.part,cell:None},font,heading>0,code,Some(prefix),inner.width(),egui::Align::Min,false){change=Some(v);}
                     }
                 });
             }
         });
+        self.fields=std::mem::take(&mut self.next_fields);
         if let Some((range,value))=change{
             let mut next=text.to_owned();next.replace_range(range,&value);return Some(next);
         }
