@@ -94,3 +94,7 @@ Markdown files remain independent of the scenario journal. Print and editor
 page counts may differ because print removes syntax markers and scenario
 notes and uses PDF font metrics. Embedded font and native print dialog
 support are not implemented. An optional page range exports only the chosen pages and renumbers them from 1. Physical print submission still requires platform acceptance testing.
+
+## Drag and drop Markdown
+
+Drop one local `.md` or `.markdown` file onto the window. With no MD open, it opens directly unless the scenario has unsaved edits. With an MD open, choose open as a new document or append to the current document. Unsaved content blocks replacement; unsupported and unreadable paths show an error. Multiple drops are rejected explicitly. Native Windows drag/drop is enabled; regression tests inject a dropped-file event. Physical Explorer/Finder drag and drop still needs native acceptance testing.
