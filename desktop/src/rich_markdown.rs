@@ -245,7 +245,7 @@ fn enter_edit(text:&str,span:Range<usize>,selection:Range<usize>,prefix:&str,cod
     (span,replacement,advance)
 }
 
-fn navigate(fields:&[NavField],index:usize,cursor:egui::text::Cursor,key:Key,goal_x:Option<f32>)->Option<(usize,usize,Option<f32>)>{
+fn navigate(fields:&[NavField],index:usize,cursor:egui::epaint::text::cursor::Cursor,key:Key,goal_x:Option<f32>)->Option<(usize,usize,Option<f32>)>{
     let f=fields.get(index)?;
     let len=f.part.end-f.part.start;
     let at=cursor.ccursor.index.min(len);
