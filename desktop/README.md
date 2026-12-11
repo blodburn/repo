@@ -55,3 +55,24 @@ IME run can verify candidate placement and OS keyboard delivery.
 - Linux CI opens the actual eframe window with a disposable legacy-schema project and verifies synthetic Korean IME, save/reopen, and DOCX/HWPX/PDF/TXT exports. The separate PDF regression checks all 90 Korean lines across three pages and excludes author notes.
 - The Rust UI includes inline manuscript styling, object-registration shortcuts, mention navigation, deleted-text recovery, and write locking. Full legacy parity and real project copies still need an acceptance pass, especially native OS Korean IME, clipboard and picker behavior, aliases, crash recovery and large manuscripts.
 - The existing GitHub release workflow is unchanged. Do not replace the native release artifacts until the Windows and macOS acceptance checks pass and distribution architecture/signing requirements are agreed.
+
+## Markdown and shared A4 view
+
+- Select **MD 열기** to edit a standalone UTF-8 .md or .markdown file.
+  The default view renders headings, common emphasis, links, lists, quotes,
+  simple pipe tables and fenced/indented code. Click a rendered line or cell
+  to edit its Markdown source inline, then Apply. Markdown source mode exposes
+  the full document, including cross-page selections and complex syntax.
+- **MD 이어 붙이기** appends B to A with a blank-line boundary. B is not
+  modified. Save explicitly to update A; undo/redo is available. External
+  changes to A prevent saving. Markdown does not use the scenario database.
+- Code blocks recognize backtick/tilde fences, language labels and common
+  keywords, comments, strings and numbers. Code is never executed.
+- Scenario and Markdown use the same A4-style page cards, margins and numbering.
+  For scenario, click a page or use previous/next to activate its editor.
+  Select continuous editing for cross-page selection. Page boundaries are visual
+  only and do not add characters to the source.
+- This is an initial block-editing subset, not complete CommonMark/GFM or a
+  Word-compatible WYSIWYG editor. Pagination estimates wrapped rows; exact
+  print-layout parity, full rich editing, Markdown images, nested markup,
+  relative link rebasing and native IME acceptance remain to be validated.
