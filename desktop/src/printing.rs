@@ -10,6 +10,16 @@ impl Default for Options { fn default()->Self {Self{numbered:true,color:true}} }
 
 pub struct Plan { pub pages:Vec<Vec<PrintRow>>, pub numbered:bool }
 
+impl Plan {
+    /// One-based inclusive range. Selected PDF pages are numbered anew.
+    pub fn range(&self,first:usize,last:usize)->Result<Self,String>{
+        if first==0 || first>last || last>self.pages.len(){
+            return Err(format!("인쇄 범위는 1~{} 페이지입니다.",self.pages.len()));
+        }
+        Ok(Self{pages:self.pages[first-1..last].to_vec(),numbered:self.numbered})
+    }
+}
+
 fn clean_inline(mut s:&str)->String {
     let mut out=String::new();
     while !s.is_empty() {
@@ -148,14 +158,37 @@ pub fn open_pdf(path:&Path)->Result<(),String> {
     std::process::Command::new("xdg-open").arg(path).spawn().map(|_|()).map_err(|e|e.to_string())
 }
 #[cfg(windows)]
-pub fn open_pdf(path:&Path)->Result<(),String> {
+pub fn open_pdf(path:&Path)->Result<(),String> { shell_pdf(path,"open") }
+
+#[cfg(windows)]
+fn shell_pdf(path:&Path,operation:&str)->Result<(),String> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name="Shell32")]
     extern "system" {fn ShellExecuteW(hwnd:isize,verb:*const u16,file:*const u16,params:*const u16,dir:*const u16,show:i32)->isize;}
-    let verb:Vec<u16>="open".encode_utf16().chain(Some(0)).collect();
+    let verb:Vec<u16>=operation.encode_utf16().chain(Some(0)).collect();
     let file:Vec<u16>=path.as_os_str().encode_wide().chain(Some(0)).collect();
     let result=unsafe{ShellExecuteW(0,verb.as_ptr(),file.as_ptr(),std::ptr::null(),std::ptr::null(),1)};
-    if result>32 {Ok(())}else{Err(format!("PDF 뷰어 열기 실패: {result}"))}
+    if result>32 {Ok(())}else{Err(format!("Windows PDF 처리 요청 실패 ({operation}): {result}"))}
+}
+
+// User explicitly selects this action. Never print automatically on save.
+// Windows delegates to the installed PDF application's print association.
+#[cfg(windows)]
+pub fn submit_print(path:&Path)->Result<String,String>{
+    let path=fs::canonicalize(path).map_err(|e|e.to_string())?;
+    shell_pdf(&path,"print")?;
+    Ok("Windows PDF 인쇄 요청 전달 · 실제 출력 결과는 인쇄 대기열에서 확인하세요.".into())
+}
+
+#[cfg(unix)]
+pub fn submit_print(path:&Path)->Result<String,String>{
+    let path=fs::canonicalize(path).map_err(|e|e.to_string())?;
+    let output=std::process::Command::new("lp").arg(&path).output()
+        .map_err(|e|format!("시스템 인쇄 명령 실행 실패: {e}"))?;
+    if !output.status.success(){
+        return Err(format!("인쇄 요청 실패: {}",String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    Ok(format!("기본 프린터 대기열 접수: {}",String::from_utf8_lossy(&output.stdout).trim()))
 }
 
 #[cfg(test)]
@@ -172,6 +205,19 @@ mod tests {
         let sc=plan("# 제목\n// private\n@@ 대사 @@\n",false,"작품",Options::default());
         assert!(!sc.pages.iter().flatten().any(|r|r.text.contains("private")));
         assert!(sc.pages.iter().flatten().any(|r|r.text=="대사"));
+    }
+    #[test]
+    fn selected_range_is_valid_and_does_not_change_original(){
+        let p=plan(&"한글 원고\n".repeat(150),true,"",Options::default());
+        assert!(p.pages.len()>2);
+        let selected=p.range(2,3).unwrap();
+        assert_eq!(selected.pages.len(),2);
+        assert_eq!(selected.pages[0][0].text,p.pages[1][0].text);
+        assert!(p.range(0,1).is_err());
+        assert!(p.range(3,2).is_err());
+        assert!(p.range(1,p.pages.len()+1).is_err());
+        let pdf=export_pdf::generate_print_pdf(&selected.pages,selected.numbered);
+        assert!(String::from_utf8_lossy(&pdf).contains("/Count 2"));
     }
     #[test]
     fn long_rows_fit_and_pages_are_numbered() {
