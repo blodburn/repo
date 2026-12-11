@@ -69,6 +69,9 @@ impl Smoke {
         match self.stage {
             0 => {
                 self.desktop.open_path(&self.root, false)?;
+                // Keep legacy source-mode IME and export coverage; visual mode has
+                // its own GUI regression for source mapping and journal history.
+                self.desktop.continuous=true;
                 self.verify_legacy()?;
                 self.desktop.update(ctx, frame);
             }
