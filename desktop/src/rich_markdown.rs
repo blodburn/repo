@@ -1,7 +1,7 @@
 //! Direct visual Markdown text and table-cell editing.
 //! Unchanged source is kept byte-for-byte. Only edited spans are encoded.
 use crate::document::{self,Block,Kind,PageSettings};
-use eframe::egui::{self,Color32,FontId,FontFamily,TextEdit,RichText};
+use eframe::egui::{self,Color32,FontId,FontFamily,TextEdit};
 use std::ops::Range;
 
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -232,7 +232,7 @@ impl State{
     fn toolbar(&mut self,ui:&mut egui::Ui,text:&str)->Option<(Range<usize>,String)>{
         let mut op=None;
         let mut block_op=None;
-        let serif_available=ui.fonts(|f|f.definitions().families.contains_key(&FontFamily::Name("repo-serif".into())));
+        let serif_available=ui.fonts(|f|f.families().contains(&FontFamily::Name("repo-serif".into())));
         if self.font==2&&!serif_available{self.font=0;}
         ui.horizontal_wrapped(|ui|{
             egui::ComboBox::from_id_salt("md-font").selected_text(["기본 고딕","고정폭","명조"][self.font]).show_ui(ui,|ui|{
