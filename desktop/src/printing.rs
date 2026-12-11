@@ -47,14 +47,14 @@ fn clean_inline(mut s:&str)->String {
     out
 }
 
-struct Builder { pages:Vec<Vec<PrintRow>>, y:f32, options:Options }
+struct Builder { pages:Vec<Vec<PrintRow>>, y:f32, options:Options, settings:document::PageSettings }
 impl Builder {
-    fn new(options:Options)->Self {Self{pages:vec![Vec::new()],y:document::MARGIN,options}}
+    fn new(options:Options,settings:document::PageSettings)->Self {Self{pages:vec![Vec::new()],y:settings.y(),options,settings}}
     fn space(&mut self,h:f32) {self.y+=h;}
     fn row(&mut self,text:&str,size:f32,indent:f32,color:[f32;3],code:bool) {
         use unicode_segmentation::UnicodeSegmentation;
-        let x=document::MARGIN+indent;
-        let available=document::PAGE_WIDTH-x-document::MARGIN;
+        let x=self.settings.x()+indent;
+        let available=document::PAGE_WIDTH-x-self.settings.right_pt();
         // CID font uses a conservative full-em advance. This deliberately
         // wraps earlier than a proportionally measured font, never later.
         let limit=(available/size).floor().max(1.0) as usize;
@@ -71,8 +71,8 @@ impl Builder {
         if !current.is_empty() || chunks.is_empty() {chunks.push(current);}
         let h=size+6.0;
         for chunk in chunks {
-            if self.y+h>document::PAGE_HEIGHT-document::MARGIN {
-                self.pages.push(Vec::new());self.y=document::MARGIN;
+            if self.y+h>document::PAGE_HEIGHT-self.settings.bottom_pt() {
+                self.pages.push(Vec::new());self.y=self.settings.y();
             }
             self.y+=size;
             self.pages.last_mut().unwrap().push(PrintRow{text:chunk,size,x,y:self.y,
@@ -84,7 +84,10 @@ impl Builder {
 }
 
 pub fn plan(text:&str,markdown:bool,title:&str,options:Options)->Plan {
-    let mut b=Builder::new(options);
+    plan_with(text,markdown,title,options,document::PageSettings::default())
+}
+pub fn plan_with(text:&str,markdown:bool,title:&str,options:Options,settings:document::PageSettings)->Plan {
+    let mut b=Builder::new(options,settings);
     let black=[0.08,0.09,0.12];
     let blue=[0.13,0.28,0.56];
     let muted=[0.30,0.33,0.38];
