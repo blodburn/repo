@@ -112,10 +112,77 @@ pub fn pages(text: &str, markdown: bool) -> Vec<Range<usize>> {
     result
 }
 
+// Layout each source line using egui's actual font metrics. The returned
+// byte ranges remain a lossless partition of the document, including CRLF.
+// Reserve space for footer and editor controls.
+pub fn measured_pages(ui:&egui::Ui,text:&str,markdown:bool)->Vec<Range<usize>> {
+    let parsed=if markdown {blocks(text)}else{
+        let mut offset=0;
+        text.split_inclusive('\n').map(|line|{
+            let range=offset..offset+line.len();offset+=line.len();
+            Block{range,kind:Kind::Paragraph}
+        }).collect()
+    };
+    let capacity=PAGE_HEIGHT-2.0*MARGIN-48.0;
+    let mut result=Vec::new();
+    let mut start=0;
+    let mut used=0.0;
+    for b in parsed {
+        let raw=&text[b.range.clone()];
+        let line=raw.trim_end_matches(['\r','\n']);
+        let font=match b.kind {
+            Kind::Heading(n)=>egui::FontId::proportional((27.0-n as f32*2.5).max(14.0)),
+            Kind::Code(_)|Kind::Fence(_)=>egui::FontId::monospace(14.0),
+            _ if markdown=>egui::FontId::proportional(15.0),
+            _=>egui::TextStyle::Body.resolve(ui.style()),
+        };
+        let width=PAGE_WIDTH-2.0*MARGIN-12.0;
+        let spacing=ui.spacing().item_spacing.y+if matches!(b.kind,Kind::Code(_)){8.0}else{0.0};
+        let measure=|s:&str| ui.fonts(|fonts|{
+            let job=egui::text::LayoutJob::simple(if s.is_empty(){" ".to_owned()}else{s.to_owned()},
+                font.clone(),ui.visuals().text_color(),width);
+            fonts.layout_job(job).size().y+spacing
+        });
+        let height=measure(line);
+        if height<=capacity {
+            if used+height>capacity && b.range.start>start {
+                result.push(start..b.range.start);start=b.range.start;used=0.0;
+            }
+            used+=height;
+        }else{
+            // An exceptionally long line must still fit a page. Split only
+            // on grapheme boundaries, using binary search for the largest
+            // prefix that fits the remaining vertical space.
+            if used>0.0 && b.range.start>start {
+                result.push(start..b.range.start);start=b.range.start;used=0.0;
+            }
+            let mut ends:Vec<usize>=line.grapheme_indices(true).map(|(i,_)|i).collect();
+            ends.push(line.len());
+            let mut at=0;
+            while at+1<ends.len(){
+                let mut lo=at+1;let mut hi=ends.len()-1;let mut best=at+1;
+                while lo<=hi{
+                    let mid=lo+(hi-lo)/2;
+                    if measure(&line[ends[at]..ends[mid]])<=capacity{best=mid;lo=mid+1;}
+                    else{hi=mid-1;}
+                }
+                used=measure(&line[ends[at]..ends[best]]);
+                at=best;
+                if at+1<ends.len(){
+                    let boundary=b.range.start+ends[at];
+                    result.push(start..boundary);start=boundary;used=0.0;
+                }
+            }
+        }
+    }
+    if start<text.len()||result.is_empty(){result.push(start..text.len());}
+    result
+}
+
 pub fn paper(ui: &mut egui::Ui, number: usize, total: usize, draw: impl FnOnce(&mut egui::Ui)) {
     let dark = ui.visuals().dark_mode;
     let paper = if dark { Color32::from_gray(29) } else { Color32::WHITE };
-    egui::Frame::new().fill(paper).stroke(egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color))
+    egui::Frame::new().fill(paper).stroke(egui::Stroke::new(1.0_f32, ui.visuals().widgets.noninteractive.bg_stroke.color))
         .inner_margin(egui::Margin::same(MARGIN as i8)).show(ui, |ui| {
             ui.set_width(PAGE_WIDTH - MARGIN*2.0);
             let top = ui.cursor().top();
@@ -140,7 +207,7 @@ fn inline(ui: &egui::Ui, text: &str, size: f32, bold: bool, italic: bool) -> egu
                     match kind {
                         0 => { fmt.color = ui.visuals().strong_text_color(); fmt.font_id.size += 0.5; },
                         1 => { fmt.font_id = egui::FontId::monospace(size); fmt.background = ui.visuals().faint_bg_color; },
-                        2 => { fmt.strikethrough = egui::Stroke::new(1.0, fmt.color); },
+                        2 => { fmt.strikethrough = egui::Stroke::new(1.0_f32, fmt.color); },
                         _ => fmt.italics = true,
                     }
                     job.append(&rest[..end],0.0,fmt);
@@ -154,7 +221,7 @@ fn inline(ui: &egui::Ui, text: &str, size: f32, bold: bool, italic: bool) -> egu
                 if let Some((_, tail)) = after.split_once(')') {
                     let mut fmt = normal.clone();
                     fmt.color = ui.visuals().hyperlink_color;
-                    fmt.underline = egui::Stroke::new(1.0,fmt.color);
+                    fmt.underline = egui::Stroke::new(1.0_f32,fmt.color);
                     job.append(label,0.0,fmt); s = tail; continue;
                 }
             }
@@ -370,7 +437,7 @@ impl Markdown {
             });
             return;
         }
-        let pg = pages(&self.text,true);
+        let pg = measured_pages(ui,&self.text,true);
         let parsed = blocks(&self.text);
         let mut begin = None;
         let mut finish = false;
@@ -454,6 +521,21 @@ mod tests {
             assert!(p.len()>2);
             assert_eq!(p.iter().map(|r|&s[r.clone()]).collect::<String>(),s);
         }
+    }
+    #[test]
+    fn measured_pages_keep_unicode_and_crlf() {
+        let ctx=egui::Context::default();
+        let s=format!("# 제목\r\n{}\r\n{}", "한😀".repeat(1200),"문단\r\n".repeat(100));
+        let _=ctx.run(egui::RawInput::default(),|ctx|{
+            egui::CentralPanel::default().show(ctx,|ui|{
+                for md in [true,false]{
+                    let p=measured_pages(ui,&s,md);
+                    assert!(p.len()>2);
+                    assert_eq!(p.iter().map(|r|&s[r.clone()]).collect::<String>(),s);
+                    assert!(p.iter().all(|r|!r.is_empty()));
+                }
+            });
+        });
     }
     #[test]
     fn fenced_code_is_not_heading_or_list() {
