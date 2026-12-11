@@ -365,6 +365,7 @@ impl State{
         }
         self.next_fields.push(NavField{slot,id,span:span.clone(),part:part.clone(),prefix:prefix.clone(),code:raw_code,
             galley:output.galley.clone(),origin:output.galley_pos,selection:output.cursor_range});
+        if output.response.clicked(){self.goal_x=None;}
         if output.response.has_focus(){
             let selection=output.cursor_range.map(|r|r.as_sorted_char_range()).unwrap_or(0..0);
             self.active=Some(Field{span:span.clone(),prefix,raw_code,selection:(part.start+selection.start)..(part.start+selection.end)});
@@ -391,6 +392,8 @@ impl State{
                 lines.join(eol)
             }else{serialize(&edited(&runs,&full))};
             if let Some(active)=&mut self.active{active.span.end=span.start+new.len();}
+            self.goal_x=None;
+            if let Some(field)=self.next_fields.last_mut(){field.part.end=part.start+value.chars().count();}
             Some((span,new))
         }else{None}
     }
@@ -503,6 +506,7 @@ impl State{
                 let mut next=text.to_owned();next.replace_range(range,&replacement);
                 self.focus=Some(Focus{slot:Slot{block:f.slot.block+advance,part:0,cell:None},offset:0});
                 self.active=None;self.goal_x=None;
+                self.fields.clear();
                 ui.ctx().request_repaint();
                 return Some(next);
             }
@@ -615,7 +619,15 @@ impl State{
         });
         self.fields=std::mem::take(&mut self.next_fields);
         if let Some((range,value))=change{
-            let mut next=text.to_owned();next.replace_range(range,&value);return Some(next);
+            let delta=value.len() as isize-(range.end-range.start) as isize;
+            let shift=|n:usize| n.saturating_add_signed(delta);
+            for f in &mut self.fields{
+                if f.span==range{f.span.end=shift(f.span.end);}
+                else if f.span.start>=range.end {f.span=shift(f.span.start)..shift(f.span.end);}
+            }
+            let mut next=text.to_owned();next.replace_range(range,&value);
+            ui.ctx().request_repaint();
+            return Some(next);
         }
         if ui.button("문단 추가").clicked(){
             let mut next=text.to_owned();if !next.ends_with('\n')&&!next.is_empty(){next.push('\n');}next.push('\n');return Some(next);
@@ -644,6 +656,63 @@ fn body(text:&str,b:&Block)->(Range<usize>,String,usize,bool){
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn heading_enter_and_paragraph_split_preserve_markdown(){
+        let s="# **제목**\r\n다음\r\n";
+        let b=document::blocks(s);let (span,prefix,_,code)=body(s,&b[0]);
+        let (range,value,advance)=enter_edit(s,span,2..2,&prefix,code);
+        let mut actual=s.to_owned();actual.replace_range(range,&value);
+        assert_eq!(actual,"# **제목**\r\n\r\n다음\r\n");assert_eq!(advance,1);
+        let s="**가나다라**";
+        let (range,value,advance)=enter_edit(s,0..s.len(),2..2,"",false);
+        let mut actual=s.to_owned();actual.replace_range(range,&value);
+        assert_eq!(actual,"**가나**\n\n**다라**");assert_eq!(advance,2);
+        let s="1. 항목";
+        let (range,value,advance)=enter_edit(s,3..s.len(),2..2,"1. ",false);
+        let mut actual=s.to_owned();actual.replace_range(range,&value);
+        assert_eq!(actual,"1. 항목\n2. \n");assert_eq!(advance,1);
+        assert_eq!(grapheme_step("가👩‍💻나",1,true),4);
+        assert_eq!(grapheme_step("가👩‍💻나",4,false),1);
+    }
+    #[test]
+    fn visual_keyboard_crosses_rows_and_preserves_table_column(){
+        let ctx=egui::Context::default();let mut state=State::default();
+        let s="# 제목\n본문\n| A | B |\n| --- | --- |\n| 값1 | 값2 |\n마지막\n";
+        let mut text=s.to_owned();
+        let mut time=0.0;
+        let mut frame=|state:&mut State,text:&mut String,events:Vec<Event>|{
+            time+=0.1;
+            let _=ctx.run(egui::RawInput{time:Some(time),events,focused:true,
+                screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1000.0,800.0))),..Default::default()},|ctx|{
+                state.filter_input(ctx);
+                egui::CentralPanel::default().show(ctx,|ui|{
+                    if let Some(next)=state.draw(ui,text,PageSettings::default()){*text=next;}
+                });
+            });
+        };
+        let key=|key|Event::Key{key,physical_key:Some(key),pressed:true,repeat:false,modifiers:Modifiers::NONE};
+        frame(&mut state,&mut text,vec![]);
+        let first=state.fields[0].id;set_cursor(&ctx,first,2,2);
+        frame(&mut state,&mut text,vec![]);
+        frame(&mut state,&mut text,vec![key(Key::ArrowDown)]);
+        assert!(ctx.memory(|m|m.has_focus(state.fields.iter().find(|f|f.slot.block==1).unwrap().id)));
+        let header=state.fields.iter().find(|f|f.slot.block==2&&f.slot.cell==Some(1)).unwrap().id;
+        set_cursor(&ctx,header,0,0);frame(&mut state,&mut text,vec![]);
+        frame(&mut state,&mut text,vec![key(Key::ArrowDown)]);
+        let cell=state.fields.iter().find(|f|f.slot.block==4&&f.slot.cell==Some(1)).unwrap();
+        assert!(ctx.memory(|m|m.has_focus(cell.id)));
+        frame(&mut state,&mut text,vec![key(Key::Insert)]);
+        assert!(state.overwrite);
+        frame(&mut state,&mut text,vec![Event::Text("X".into())]);
+        assert!(text.contains("| 값1 | X2 |"),"{text}");
+        let heading=state.fields.iter().find(|f|f.slot.block==0).unwrap().id;
+        set_cursor(&ctx,heading,2,2);frame(&mut state,&mut text,vec![]);
+        frame(&mut state,&mut text,vec![key(Key::Enter)]);
+        frame(&mut state,&mut text,vec![]);
+        assert!(text.starts_with("# 제목\n\n본문"),"{text}");
+        let blank=state.fields.iter().find(|f|f.slot.block==1).unwrap().id;
+        assert!(ctx.memory(|m|m.has_focus(blank)));
+    }
     #[test]
     fn visible_edits_keep_markup_and_unicode(){
         let r=parse("**한글** and [문서](https://example.org) \x60x\x60");
