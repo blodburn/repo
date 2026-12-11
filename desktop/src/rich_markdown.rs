@@ -5,9 +5,10 @@ use eframe::egui::{self,Color32,FontId,FontFamily,TextEdit};
 use std::{ops::Range,sync::Arc};
 use unicode_segmentation::UnicodeSegmentation;
 use egui::{Key,Event,Modifiers};
+use repo_core::syntax::{parse_line,extract_explicit_objects,ElementKind};
 
 #[derive(Clone,Debug,PartialEq,Eq)]
-enum Mark{Plain,Bold,Italic,Strike,Code,Link(String)}
+enum Mark{Plain,Bold,Italic,Strike,Code,Link(String),Verbatim,Object(String,String)}
 #[derive(Clone,Debug)]
 struct Run{visible:String,raw:String,mark:Mark}
 fn escape(s:&str)->String{
@@ -19,6 +20,8 @@ fn encode(s:&str,mark:&Mark)->String{
     if s.is_empty(){return String::new();}
     let e=escape(s);
     match mark{
+        Mark::Verbatim=>s.to_owned(),
+        Mark::Object(before,after)=>if s.contains(['[',']','|',':','\n','\r']){s.to_owned()}else{format!("{before}{s}{after}")},
         Mark::Plain=>e,Mark::Bold=>format!("**{e}**"),Mark::Italic=>format!("*{e}*"),
         Mark::Strike=>format!("~~{e}~~"),Mark::Link(url)=>format!("[{e}]({url})"),
         Mark::Code=>{
@@ -70,6 +73,85 @@ fn parse(mut s:&str)->Vec<Run>{
         let n=s.chars().next().unwrap().len_utf8();push_plain(&mut out,&s[..n],&s[..n]);s=&s[n..];
     }
     out
+}
+// Scenario syntax is not Markdown syntax. Keep its object identity and
+// wrapper bytes while presenting only the readable content.
+fn scenario_runs(s:&str)->Vec<Run>{
+    let mut result=Vec::new();let mut pos=0;
+    for object in extract_explicit_objects(s){
+        if object.start>pos{
+            let v=&s[pos..object.start];
+            result.push(Run{visible:v.into(),raw:v.into(),mark:Mark::Verbatim});
+        }
+        let raw=&s[object.start..object.end];
+        if let Some(at)=raw.rfind(&object.name){
+            result.push(Run{visible:object.name.clone(),raw:raw.into(),mark:Mark::Object(raw[..at].into(),raw[at+object.name.len()..].into())});
+        }else{result.push(Run{visible:raw.into(),raw:raw.into(),mark:Mark::Verbatim});}
+        pos=object.end;
+    }
+    if pos<s.len(){let v=&s[pos..];result.push(Run{visible:v.into(),raw:v.into(),mark:Mark::Verbatim});}
+    if result.is_empty(){result.push(Run{visible:String::new(),raw:String::new(),mark:Mark::Verbatim});}
+    result
+}
+fn scenario_body(text:&str,b:&Block)->(Range<usize>,String,usize,bool){
+    let line=text[b.range.clone()].trim_end_matches(['\r','\n']);
+    let leading=line.len()-line.trim_start().len();
+    let trimmed=line.trim();
+    let kind=parse_line(line).kind;
+    let (open,close)=match kind{
+        ElementKind::Scene=>("#",""),
+        ElementKind::Dialogue=>("@@","@@"),
+        ElementKind::Description=>("##","##"),
+        ElementKind::Narration=>if trimmed.starts_with("₩₩"){("₩₩","₩₩")}else{("\\\\","\\\\")},
+        ElementKind::Note=>("//",""),
+        _=>("",""),
+    };
+    if open.is_empty(){return(b.range.start..b.range.start+line.len(),String::new(),0,false);}
+    let end=(leading+trimmed.len()).saturating_sub(close.len());
+    let after=(leading+open.len()).min(end);
+    let inner=&line[after..end];
+    let a=after+inner.len()-inner.trim_start().len();
+    let z=after+inner.trim_end().len();
+    let a=a.min(z);
+    (b.range.start+a..b.range.start+z,line[..a].to_owned(),if kind==ElementKind::Scene{2}else{0},false)
+}
+fn scenario_enter(text:&str,span:Range<usize>,selection:Range<usize>,prefix:&str)->(Range<usize>,String,usize){
+    let runs=scenario_runs(&text[span.clone()]);
+    let n=visible(&runs).chars().count();let a=selection.start.min(n);let b=selection.end.max(a).min(n);
+    let left=serialize(&fragment(&runs,0..a));let right=serialize(&fragment(&runs,b..n));
+    let line_end=text[span.end..].find(['\r','\n']).map(|i|span.end+i).unwrap_or(text.len());
+    let suffix=&text[span.end..line_end];
+    let line_start=span.start.saturating_sub(prefix.len());
+    let kind=parse_line(&text[line_start..line_end]).kind;
+    let eol=if text.contains("\r\n"){"\r\n"}else{"\n"};
+    let following=if matches!(kind,ElementKind::Dialogue|ElementKind::Description|ElementKind::Narration|ElementKind::Note){prefix}else{""};
+    let close=if following.is_empty(){""}else{suffix};
+    let mut next=format!("{left}{suffix}{eol}{following}{right}{close}");
+    if line_end==text.len()&&right.is_empty()&&following.is_empty(){next.push_str(eol);}
+    (span.start..line_end,next,1)
+}
+fn source_to_visible(runs:&[Run],raw_offset:usize)->usize{
+    let mut raw=0;let mut shown=0;
+    for r in runs{
+        if raw_offset<=raw+r.raw.len(){
+            let prefix=match &r.mark{Mark::Object(p,_)=>p.len(),_=>0};
+            let at=raw_offset.saturating_sub(raw+prefix).min(r.visible.len());
+            let at=(0..=at).rev().find(|n|r.visible.is_char_boundary(*n)).unwrap_or(0);
+            return shown+r.visible[..at].chars().count();
+        }
+        raw+=r.raw.len();shown+=r.visible.chars().count();
+    }shown
+}
+fn visible_to_source(runs:&[Run],offset:usize)->usize{
+    let mut raw=0;let mut shown=0;
+    for r in runs{
+        let n=r.visible.chars().count();
+        if offset<=shown+n{
+            let prefix=match &r.mark{Mark::Object(p,_)=>p.len(),_=>0};
+            return raw+prefix+byte(&r.visible,offset.saturating_sub(shown));
+        }
+        raw+=r.raw.len();shown+=n;
+    }raw
 }
 fn visible(runs:&[Run])->String{runs.iter().map(|r|r.visible.as_str()).collect()}
 fn serialize(runs:&[Run])->String{runs.iter().map(|r|r.raw.as_str()).collect()}
@@ -191,6 +273,7 @@ pub struct State{
     active:Option<Field>,font:usize,face:Option<String>,size:Option<f32>,session:u64,
     fields:Vec<NavField>,next_fields:Vec<NavField>,focus:Option<Focus>,goal_x:Option<f32>,
     pub overwrite:bool,ime:crate::ManuscriptIme,
+    scenario:bool,source_jump:Option<(usize,usize)>,scroll_target:Option<egui::Id>,
 }
 
 fn grapheme_step(s:&str,at:usize,forward:bool)->usize{
@@ -270,7 +353,8 @@ fn navigate(fields:&[NavField],index:usize,cursor:egui::epaint::text::cursor::Cu
                     let min=g.origin.x;let max=min+g.galley.rect.width();
                     if x<min{min-x}else if x>max{x-max}else{0.0}
                 };
-                dist(a).total_cmp(&dist(b)).then_with(||(a.slot.cell!=f.slot.cell).cmp(&(b.slot.cell!=f.slot.cell)))
+                let column=if f.slot.cell.is_some(){(a.slot.cell!=f.slot.cell).cmp(&(b.slot.cell!=f.slot.cell))}else{std::cmp::Ordering::Equal};
+                column.then_with(||dist(a).total_cmp(&dist(b)))
             }).map(|(i,_)|i).unwrap_or(adjacent);
         let g=&fields[target];
         let y=if down{g.galley.rows.first()}else{g.galley.rows.last()}.map(|r|r.rect.center().y).unwrap_or(0.0);
@@ -289,6 +373,40 @@ fn navigate(fields:&[NavField],index:usize,cursor:egui::epaint::text::cursor::Cu
 }
 
 impl State{
+    pub fn owns_focus(&self,ctx:&egui::Context)->bool{ctx.memory(|m|self.fields.iter().any(|f|m.has_focus(f.id)))}
+    pub fn request_source_selection(&mut self,selection:(usize,usize)){self.source_jump=Some(selection);self.goal_x=None;}
+    pub fn source_selection(&self,ctx:&egui::Context,text:&str)->Option<(usize,usize)>{
+        let f=self.fields.iter().find(|f|ctx.memory(|m|m.has_focus(f.id)))?;
+        let sel=f.selection?;
+        let raw=text.get(f.span.clone())?;
+        let runs=scenario_runs(raw);
+        let offset=|n:usize|{
+            let at=f.span.start+visible_to_source(&runs,f.part.start+n);
+            text[..at.min(text.len())].chars().count()
+        };
+        Some((offset(sel.primary.ccursor.index),offset(sel.secondary.ccursor.index)))
+    }
+    fn apply_source_jump(&mut self,ctx:&egui::Context,text:&str){
+        let Some((a,b))=self.source_jump else{return;};
+        let start=byte(text,a);let end=byte(text,b);
+        let target=self.fields.iter().filter(|f|f.span.start<=start&&start<=f.span.end).find(|f|{
+            let n=source_to_visible(&scenario_runs(&text[f.span.clone()]),start-f.span.start);
+            f.part.start<=n&&n<=f.part.end
+        }).or_else(||self.fields.iter().find(|f|f.span.start>=start)).or_else(||self.fields.last());
+        if let Some(f)=target{
+            let runs=scenario_runs(&text[f.span.clone()]);
+            let offset=|at:usize|source_to_visible(&runs,at.saturating_sub(f.span.start)).saturating_sub(f.part.start).min(f.part.end-f.part.start);
+            set_cursor(ctx,f.id,offset(start),offset(end));
+            self.scroll_target=Some(f.id);self.source_jump=None;ctx.request_repaint();
+        }
+    }
+    fn runs(&self,raw:&str,code:bool)->Vec<Run>{
+        if self.scenario{scenario_runs(raw)}
+        else if code{vec![Run{visible:raw.into(),raw:raw.into(),mark:Mark::Plain}]}else{parse(raw)}
+    }
+    fn body(&self,text:&str,b:&Block)->(Range<usize>,String,usize,bool){
+        if self.scenario{scenario_body(text,b)}else{body(text,b)}
+    }
     fn font(&self,code:bool,heading:usize)->FontId{
         let size=self.size.unwrap_or(15.0)+if heading>0{(7.0-heading as f32).max(1.0)*1.7}else{0.0};
         let family=if code||self.font==1{FontFamily::Monospace}else if let Some(face)=&self.face{FontFamily::Name(face.clone().into())}else{FontFamily::Proportional};
@@ -305,12 +423,13 @@ impl State{
                 Mark::Italic=>fmt.italics=true,
                 Mark::Strike=>fmt.strikethrough=egui::Stroke::new(1.0_f32,fmt.color),
                 Mark::Code=>{fmt.font_id.family=FontFamily::Monospace;fmt.background=ui.visuals().faint_bg_color;}
+                Mark::Object(_,_)=>{fmt.color=ui.visuals().hyperlink_color;},
                 Mark::Link(_)=>{fmt.color=ui.visuals().hyperlink_color;fmt.underline=egui::Stroke::new(1.0_f32,fmt.color);}
                 _=>{}
             }job.append(&r.visible,0.0,fmt);
         }job
     }
-    pub fn invalidate(&mut self){self.active=None;self.fields.clear();self.next_fields.clear();self.focus=None;self.goal_x=None;self.ime=Default::default();self.session=self.session.wrapping_add(1);}
+    pub fn invalidate(&mut self){self.active=None;self.fields.clear();self.next_fields.clear();self.focus=None;self.goal_x=None;self.source_jump=None;self.scroll_target=None;self.ime=Default::default();self.session=self.session.wrapping_add(1);}
     pub fn filter_input(&mut self,ctx:&egui::Context)->bool{
         let owns=ctx.memory(|m|self.fields.iter().any(|f|m.has_focus(f.id)));
         ctx.input_mut(|i|self.ime.filter(&mut i.events,owns))
@@ -321,7 +440,7 @@ impl State{
     }
     fn field(&mut self,ui:&mut egui::Ui,text:&str,span:Range<usize>,part:Range<usize>,id:egui::Id,slot:Slot,font:FontId,header:bool,raw_code:bool,prefix:Option<String>,width:f32,alignment:egui::Align,cell:bool)->Option<(Range<usize>,String)>{
         let raw=&text[span.clone()];
-        let runs=if raw_code{vec![Run{visible:raw.into(),raw:raw.into(),mark:Mark::Plain}]}else{parse(raw)};
+        let runs=self.runs(raw,raw_code);
         let all=visible(&runs);
         let shown=fragment(&runs,part.clone());
         let mut value=visible(&shown);
@@ -352,13 +471,23 @@ impl State{
                 for s in &mut job.sections{s.format.font_id.size=font.size;}
                 job
             }else{self.job(ui,&edited(&shown,new),&font,header)};
+            if self.scenario {
+                let role=prefix.as_deref().unwrap_or("").trim_start();
+                for section in &mut job.sections{
+                    if role.starts_with("@@"){section.format.color=Color32::from_rgb(70,140,220);}
+                    else if role.starts_with("##"){section.format.italics=true;}
+                    else if role.starts_with("₩₩")||role.starts_with("\\\\"){section.format.color=Color32::from_rgb(110,150,95);}
+                    else if role.starts_with("//"){section.format.color=ui.visuals().weak_text_color();section.format.italics=true;}
+                }
+            }
             job.wrap.max_width=w;
             ui.fonts(|fonts|fonts.layout_job(job))
         };
         let output=TextEdit::multiline(&mut value).id(id).font(font.clone()).frame(false)
             .margin(egui::Margin::same(0)).desired_rows(1).desired_width(width.max(8.0))
             .horizontal_align(alignment).layouter(&mut layouter).show(ui);
-        if target.is_some(){
+        if target.is_some()||self.scroll_target==Some(id){
+            if self.scroll_target==Some(id){self.scroll_target=None;}
             if let Some(range)=output.cursor_range{
                 ui.scroll_to_rect(output.galley.pos_from_cursor(&range.primary).translate(output.galley_pos.to_vec2()),Some(egui::Align::Center));
             }else{ui.scroll_to_rect(output.response.rect,Some(egui::Align::Center));}
@@ -371,13 +500,13 @@ impl State{
             self.active=Some(Field{span:span.clone(),prefix,raw_code,selection:(part.start+selection.start)..(part.start+selection.end)});
         }
         if output.response.changed(){
-            if cell{value=value.replace(['\r','\n']," ");}
+            if cell||self.scenario{value=value.replace(['\r','\n']," ");}
             let mut full=all;
             let a=byte(&full,part.start);let b=byte(&full,part.end);
             full.replace_range(a..b,&value);
             // Pasted multi-line text must not wrap multiple paragraphs inside
             // a single emphasis marker. Split the serialized runs per line.
-            let new=if raw_code{full}else if full.contains('\n'){
+            let new=if self.scenario{serialize(&edited(&runs,&full))}else if raw_code{full}else if full.contains('\n'){
                 let result=edited(&runs,&full);
                 let mut lines=vec![String::new()];
                 for run in result{
@@ -416,17 +545,27 @@ impl State{
             ui.separator();
             if ui.button(if self.overwrite{"OVR · 덮어쓰기"}else{"INS · 삽입"}).on_hover_text("Insert: 삽입 / 덮어쓰기 전환").clicked(){self.overwrite=!self.overwrite;}
             ui.separator();
-            for (label,kind) in [("본문",""),("제목 1","# "),("제목 2","## "),("제목 3","### "),("목록","- "),("인용","> ")]{
+            let kinds:&[(&str,&str)]=if self.scenario{
+                &[("본문",""),("장면","# "),("대사","@@ "),("지문","## "),("나레이션","₩₩ "),("메모","// ")]
+            }else{&[("본문",""),("제목 1","# "),("제목 2","## "),("제목 3","### "),("목록","- "),("인용","> ")]};
+            for &(label,kind) in kinds{
                 if ui.button(label).clicked(){block_op=Some(kind);}
             }
-            for (label,mark) in [("B",Mark::Bold),("I",Mark::Italic),("S",Mark::Strike),("Code",Mark::Code)]{
-                if ui.button(label).clicked(){op=Some(mark);}
+            if !self.scenario{
+                for (label,mark) in [("B",Mark::Bold),("I",Mark::Italic),("S",Mark::Strike),("Code",Mark::Code)]{
+                    if ui.button(label).clicked(){op=Some(mark);}
+                }
             }
         });
         if let (Some(prefix),Some(field))=(block_op,self.active.as_ref()){
             if let Some(old)=&field.prefix{
                 let start=field.span.start.saturating_sub(old.len());
                 if !field.raw_code && field.span.start<=text.len() && text.is_char_boundary(start) && text.is_char_boundary(field.span.start) && &text[start..field.span.start]==old{
+                    if self.scenario {
+                        let end=text[field.span.end..].find(['\r','\n']).map(|i|field.span.end+i).unwrap_or(text.len());
+                        let suffix=match prefix{"@@ "=>" @@","## "=>" ##","₩₩ "=>" ₩₩",_=>""};
+                        return Some((start..end,format!("{prefix}{}{suffix}",&text[field.span.clone()])));
+                    }
                     let bom=if old.starts_with('\u{feff}'){"\u{feff}"}else{""};
                     return Some((start..field.span.start,format!("{bom}{prefix}")));
                 }
@@ -502,7 +641,9 @@ impl State{
                 if f.span.end>text.len()||!text.is_char_boundary(f.span.start)||!text.is_char_boundary(f.span.end){continue;}
                 let a=f.part.start+cur.ccursor.index.min(anchor.ccursor.index);
                 let b=f.part.start+cur.ccursor.index.max(anchor.ccursor.index);
-                let (range,replacement,advance)=enter_edit(text,f.span.clone(),a..b,f.prefix.as_deref().unwrap_or(""),f.code);
+                let (range,replacement,advance)=if self.scenario{
+                    scenario_enter(text,f.span.clone(),a..b,f.prefix.as_deref().unwrap_or(""))
+                }else{enter_edit(text,f.span.clone(),a..b,f.prefix.as_deref().unwrap_or(""),f.code)};
                 let mut next=text.to_owned();next.replace_range(range,&replacement);
                 self.focus=Some(Focus{slot:Slot{block:f.slot.block+advance,part:0,cell:None},offset:0});
                 self.active=None;self.goal_x=None;
@@ -531,14 +672,19 @@ impl State{
         }
         None
     }
+    pub fn draw_scenario(&mut self,ui:&mut egui::Ui,text:&str,settings:PageSettings)->Option<String>{self.scenario=true;self.draw(ui,text,settings)}
     pub fn draw(&mut self,ui:&mut egui::Ui,text:&str,settings:PageSettings)->Option<String>{
         if let Some(next)=self.keyboard(ui,text){return Some(next);}
         self.next_fields.clear();
 
         if let Some((range,value))=self.toolbar(ui,text){let mut next=text.to_owned();next.replace_range(range,&value);self.active=None;return Some(next);}
-        let mut blocks=document::blocks(text);
+        let mut blocks=if self.scenario{
+            let mut at=0;
+            let mut rows:Vec<Block>=text.split_inclusive('\n').map(|s|{let range=at..at+s.len();at+=s.len();Block{range,kind:Kind::Paragraph}}).collect();
+            if rows.is_empty(){rows.push(Block{range:0..0,kind:Kind::Blank});}rows
+        }else{document::blocks(text)};
         if text.ends_with('\n') {blocks.push(Block{range:text.len()..text.len(),kind:Kind::Blank});}
-        let tables=table_rows(text,&blocks);
+        let tables=if self.scenario{vec![None;blocks.len()]}else{table_rows(text,&blocks)};
         let width=settings.width();
         let capacity=(settings.height()-12.0).max(40.0);
         let mut pieces=Vec::<Piece>::new();
@@ -562,9 +708,9 @@ impl State{
                 continue;
             }
             if matches!(b.kind,Kind::Fence(_)|Kind::Rule){pieces.push(Piece{block:i,part:0,ranges:vec![0..0],height:22.0});continue;}
-            let (span,_,heading,code)=body(text,b);
+            let (span,_,heading,code)=self.body(text,b);
             let raw=&text[span];
-            let runs=if code{vec![Run{visible:raw.into(),raw:raw.into(),mark:Mark::Plain}]}else{parse(raw)};
+            let runs=self.runs(raw,code);
             let font=self.font(code,heading);
             let content_width=if matches!(b.kind,Kind::List|Kind::Quote){width-24.0}else{width};
             for (part,(range,h)) in self.split(ui,&runs,&font,heading>0,content_width-4.0,capacity-6.0).into_iter().enumerate(){
@@ -581,7 +727,7 @@ impl State{
                     ui.spacing_mut().item_spacing.y=0.0;
                     for index in r.clone(){
                         let piece=&pieces[index];let i=piece.block;
-                        let b=&blocks[i];let id=egui::Id::new(("rich-md",self.session,i,piece.part));
+                        let b=&blocks[i];let id=egui::Id::new(("rich-doc",self.scenario,self.session,i,piece.part));
                         let (rect,_)=ui.allocate_exact_size(egui::vec2(width,piece.height),egui::Sense::hover());
                         if let Some(row)=&tables[i]{
                             let cw=width/row.cells.len().max(1) as f32;
@@ -602,7 +748,7 @@ impl State{
                             ui.painter().text(rect.left_top(),egui::Align2::LEFT_TOP,format!("Code · {lang}"),FontId::monospace(12.0),ui.visuals().weak_text_color());continue;
                         }
                         if matches!(b.kind,Kind::Rule){ui.painter().hline(rect.x_range(),rect.center().y,ui.visuals().widgets.noninteractive.bg_stroke);continue;}
-                        let (span,prefix,heading,code)=body(text,b);
+                        let (span,prefix,heading,code)=self.body(text,b);
                         let font=self.font(code,heading);
                         let label=if matches!(b.kind,Kind::List){if prefix.trim_start().starts_with(['-','*','+']){"•".to_owned()}else{prefix.trim().to_owned()}}else if matches!(b.kind,Kind::Quote){"│".into()}else{String::new()};
                         let inner=if !label.is_empty(){
@@ -618,6 +764,7 @@ impl State{
             }
         });
         self.fields=std::mem::take(&mut self.next_fields);
+        if self.scenario && change.is_none(){self.apply_source_jump(ui.ctx(),text);}
         if let Some((range,value))=change{
             let delta=value.len() as isize-(range.end-range.start) as isize;
             let shift=|n:usize| n.saturating_add_signed(delta);
@@ -656,6 +803,24 @@ fn body(text:&str,b:&Block)->(Range<usize>,String,usize,bool){
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn scenario_adapter_preserves_wrappers_and_object_identity(){
+        let s="@@ [[장소:서울역]]으로 가자 @@\r\n";
+        let b=Block{range:0..s.len(),kind:Kind::Paragraph};
+        let (span,prefix,_,_)=scenario_body(s,&b);
+        let runs=scenario_runs(&s[span.clone()]);
+        assert_eq!(visible(&runs),"서울역으로 가자");
+        assert_eq!(serialize(&runs),"[[장소:서울역]]으로 가자");
+        let next=serialize(&edited(&runs,"서울역으로 간다"));
+        assert_eq!(next,"[[장소:서울역]]으로 간다");
+        let (r,v,_)=scenario_enter(s,span,5..5,&prefix);
+        let mut out=s.to_owned();out.replace_range(r,&v);
+        assert_eq!(out,"@@ [[장소:서울역]]으로 @@\r\n@@  가자 @@\r\n");
+        let parsed:Vec<_>=out.lines().map(parse_line).collect();
+        assert!(parsed.iter().all(|p|p.kind==ElementKind::Dialogue));
+        assert_eq!(parsed[0].explicit_objects[0].object_type,"location");
+        assert_eq!(visible_to_source(&runs,0), "[[장소:".len());
+    }
     #[test]
     fn heading_enter_and_paragraph_split_preserve_markdown(){
         let s="# **제목**\r\n다음\r\n";
