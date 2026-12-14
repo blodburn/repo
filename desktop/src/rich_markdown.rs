@@ -768,7 +768,7 @@ impl State{
         let mut anchor=cursor.secondary;
         for (key,shift,event) in pressed{
             if key==Key::Insert{self.overwrite=!self.overwrite;continue;}
-            let f=&self.fields[current];
+            let f=self.fields[current].clone();
             if matches!(key,Key::Backspace|Key::Delete){
                 let at=cur.ccursor.index;
                 let n=f.part.end-f.part.start;
