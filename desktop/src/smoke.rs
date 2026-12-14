@@ -142,7 +142,7 @@ impl Smoke {
             6 => {
                 let a=self.root.join("a.md");
                 let b=self.root.join("b.md");
-                fs::write(&a,"# 한글 문서\n**강조 본문**\n\x60\x60\x60rust\n// keep_me\nfn main() {}\n\x60\x60\x60\n").map_err(|e|e.to_string())?;
+                fs::write(&a,"# 한글 문서\n**강조 본문**\n\n| 항목 | 수량 | 상태 |\n| --- | ---: | --- |\n| 표 검증 | 100 | 완료 |\n| <!--repo-colspan:2-->병합 확인 |  | 정상 |\n\n\x60\x60\x60rust\n// keep_me\nfn main() {}\n\x60\x60\x60\n").map_err(|e|e.to_string())?;
                 fs::write(&b,"## 이어붙인 문서\n").map_err(|e|e.to_string())?;
                 self.desktop.open_markdown_path(&a)?;
                 self.desktop.markdown.as_mut().unwrap().append(&b)?;

@@ -87,7 +87,9 @@ impl Builder {
         let width=self.settings.width();
         let widths=rich_markdown::column_widths(width,row.cells.len(),custom.get(&row.group));
         let size=10.0_f32;let line_height=15.0_f32;let pad=4.0_f32;
-        let columns:Vec<Vec<String>>=row.cells.iter().zip(&widths).map(|(cell,w)|{
+        let columns:Vec<Vec<String>>=row.cells.iter().enumerate().map(|(j,cell)|{
+            if cell.covered{return Vec::new();}
+            let w:f32=widths[j..j+cell.colspan].iter().sum();
             let text=rich_markdown::table_text(&text[cell.span.clone()]);
             let limit=((w-2.0*pad)/size).floor().max(1.0) as usize;
             let mut chunks=vec![String::new()];let mut used=0;
@@ -108,16 +110,17 @@ impl Builder {
             let height=pad*2.0+(end-start) as f32*line_height;
             let mut x=self.settings.x();
             for (j,lines) in columns.iter().enumerate(){
-                let w=widths[j];
-                self.boxes.last_mut().unwrap().push(PrintBox{x,y:self.y,width:w,height,header:row.header});
+                let left=x;x+=widths[j];
+                if row.cells[j].covered{continue;}
+                let w:f32=widths[j..j+row.cells[j].colspan].iter().sum();
+                self.boxes.last_mut().unwrap().push(PrintBox{x:left,y:self.y,width:w,height,header:row.header});
                 for k in start..end.min(lines.len()){
                     let line=&lines[k];
                     let advance=line.chars().count() as f32*size;
                     let spare=(w-2.0*pad-advance).max(0.0);
                     let offset=match row.cells[j].align{egui::Align::Min=>0.0,egui::Align::Center=>spare/2.0,egui::Align::Max=>spare};
-                    self.pages.last_mut().unwrap().push(PrintRow{text:line.clone(),size,x:x+pad+offset,y:self.y+pad+size+(k-start) as f32*line_height,color:[0.08,0.09,0.12],code:false});
+                    self.pages.last_mut().unwrap().push(PrintRow{text:line.clone(),size,x:left+pad+offset,y:self.y+pad+size+(k-start) as f32*line_height,color:[0.08,0.09,0.12],code:false});
                 }
-                x+=w;
             }
             self.y+=height;start=end;
             if start<count{self.new_page();}
@@ -248,6 +251,15 @@ pub fn submit_print(path:&Path)->Result<String,String>{
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn merged_cells_print_without_internal_border(){
+        let text="| A | B | C |\n| --- | --- | --- |\n| <!--repo-colspan:2-->합친 셀 |  | 끝 |\n";
+        let p=plan(text,true,"",Options::default());
+        assert_eq!(p.boxes[0].len(),5);
+        assert!((p.boxes[0][3].width-2.0*p.boxes[0][0].width).abs()<0.1);
+        assert!(p.pages[0].iter().any(|r|r.text=="합친 셀"));
+        assert!(!p.pages[0].iter().any(|r|r.text.contains("repo-colspan")));
+    }
     #[test]
     fn table_geometry_matches_custom_widths_and_survives_page_range(){
         let text="| 항목 | 수량 |\n| --- | ---: |\n| A\\|B | 100 |\n";
