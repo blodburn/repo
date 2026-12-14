@@ -266,7 +266,7 @@ struct NavField{
     prefix:Option<String>,code:bool,galley:Arc<egui::Galley>,origin:egui::Pos2,
     selection:Option<egui::text::CursorRange>,
 }
-#[derive(Clone,Copy)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
 struct Focus{slot:Slot,offset:usize}
 #[derive(Default)]
 pub struct State{
@@ -274,6 +274,7 @@ pub struct State{
     fields:Vec<NavField>,next_fields:Vec<NavField>,focus:Option<Focus>,goal_x:Option<f32>,
     pub overwrite:bool,ime:crate::ManuscriptIme,
     scenario:bool,source_jump:Option<(usize,usize)>,scroll_target:Option<egui::Id>,
+    selection_anchor:Option<Focus>,selection_head:Option<Focus>,edit_notice:Option<String>,
 }
 
 fn grapheme_step(s:&str,at:usize,forward:bool)->usize{
@@ -429,7 +430,7 @@ impl State{
             }job.append(&r.visible,0.0,fmt);
         }job
     }
-    pub fn invalidate(&mut self){self.active=None;self.fields.clear();self.next_fields.clear();self.focus=None;self.goal_x=None;self.source_jump=None;self.scroll_target=None;self.ime=Default::default();self.session=self.session.wrapping_add(1);}
+    pub fn invalidate(&mut self){self.active=None;self.fields.clear();self.next_fields.clear();self.focus=None;self.goal_x=None;self.source_jump=None;self.scroll_target=None;self.selection_anchor=None;self.selection_head=None;self.ime=Default::default();self.session=self.session.wrapping_add(1);}
     pub fn filter_input(&mut self,ctx:&egui::Context)->bool{
         let owns=ctx.memory(|m|self.fields.iter().any(|f|m.has_focus(f.id)));
         ctx.input_mut(|i|self.ime.filter(&mut i.events,owns))
@@ -491,6 +492,27 @@ impl State{
             if let Some(range)=output.cursor_range{
                 ui.scroll_to_rect(output.galley.pos_from_cursor(&range.primary).translate(output.galley_pos.to_vec2()),Some(egui::Align::Center));
             }else{ui.scroll_to_rect(output.response.rect,Some(egui::Align::Center));}
+        }
+        if let (Some(a),Some(b))=(self.selection_anchor,self.selection_head){
+            let order=|s:Slot|(s.block,s.part,s.cell.unwrap_or(0));
+            let (lo,hi)=if (order(a.slot),a.offset)<=(order(b.slot),b.offset){(a,b)}else{(b,a)};
+            if order(lo.slot)<=order(slot)&&order(slot)<=order(hi.slot){
+                let n=value.chars().count();
+                let start=if lo.slot==slot{lo.offset.saturating_sub(part.start).min(n)}else{0};
+                let end=if hi.slot==slot{hi.offset.saturating_sub(part.start).min(n)}else{n};
+                if start<end{
+                    let g=&output.galley;
+                    let a=g.from_ccursor(egui::text::CCursor::new(start));let b=g.from_ccursor(egui::text::CCursor::new(end));
+                    let ar=a.rcursor.row;let br=b.rcursor.row;
+                    for k in ar..=br.min(g.rows.len().saturating_sub(1)){
+                        let row=&g.rows[k];
+                        let x0=if k==ar{g.pos_from_cursor(&a).left()}else{row.rect.left()};
+                        let x1=if k==br{g.pos_from_cursor(&b).left()}else{row.rect.right()};
+                        let rect=egui::Rect::from_min_max(egui::pos2(x0.min(x1),row.rect.top()),egui::pos2(x0.max(x1),row.rect.bottom())).translate(output.galley_pos.to_vec2());
+                        ui.painter().rect_filled(rect,0.0,Color32::from_rgba_unmultiplied(64,135,224,85));
+                    }
+                }
+            }
         }
         self.next_fields.push(NavField{slot,id,span:span.clone(),part:part.clone(),prefix:prefix.clone(),code:raw_code,
             galley:output.galley.clone(),origin:output.galley_pos,selection:output.cursor_range});
@@ -607,8 +629,114 @@ impl State{
         }
         result
     }
+    fn selection_bounds(&self)->Option<(usize,usize,usize,usize)>{
+        let a=self.selection_anchor?;let b=self.selection_head?;
+        let i=self.fields.iter().position(|f|f.slot==a.slot)?;
+        let j=self.fields.iter().position(|f|f.slot==b.slot)?;
+        if i<j||(i==j&&a.offset<=b.offset){Some((i,a.offset,j,b.offset))}
+        else{Some((j,b.offset,i,a.offset))}
+    }
+    fn clear_selection(&mut self){self.selection_anchor=None;self.selection_head=None;}
+    fn selection_text(&self)->Option<String>{
+        let (i,a,j,b)=self.selection_bounds()?;
+        let mut result=String::new();
+        for k in i..=j{
+            let f=&self.fields[k];
+            let start=if k==i{a.saturating_sub(f.part.start)}else{0};
+            let end=if k==j{b.saturating_sub(f.part.start)}else{f.part.end-f.part.start};
+            if k>i{
+                let prev=&self.fields[k-1];
+                if prev.span!=f.span{result.push(if prev.slot.block==f.slot.block{'\t'}else{'\n'});}
+            }
+            result.push_str(cut(&f.galley.job.text,start,end));
+        }
+        Some(result)
+    }
+    // Replace the selection using the first paragraph's structural style.
+    // Table/code boundaries are protected, so visual edits cannot destroy
+    // delimiters or turn adjacent paragraphs into a malformed table/fence.
+    fn replace_selected(&mut self,text:&str,i:usize,a:usize,j:usize,b:usize,insert:&str)->Result<String,String>{
+        let first=self.fields[i].clone();let last=self.fields[j].clone();
+        let ar=self.runs(text.get(first.span.clone()).ok_or("문서가 변경되었습니다.")?,first.code);
+        let br=self.runs(text.get(last.span.clone()).ok_or("문서가 변경되었습니다.")?,last.code);
+        let av=visible(&ar);let bv=visible(&br);
+        let a=a.min(av.chars().count());let b=b.min(bv.chars().count());
+        if insert.contains(['\r','\n']){return Err("여러 문단 선택에는 한 줄 텍스트만 붙일 수 있습니다.".into());}
+        let len=insert.chars().count();
+        let next=if first.span==last.span{
+            let mut v=av.clone();v.replace_range(byte(&av,a)..byte(&av,b),insert);
+            let raw=if first.code{v}else{serialize(&edited(&ar,&v))};
+            let mut out=text.to_owned();out.replace_range(first.span.clone(),&raw);out
+        }else if first.slot.cell.is_some()||last.slot.cell.is_some()||self.fields[i..=j].iter().any(|f|f.slot.cell.is_some()){
+            // Multi-cell deletion clears cell text, not the table skeleton.
+            if !insert.is_empty()||self.fields[i..=j].iter().any(|f|f.slot.cell.is_none()){
+                return Err("표와 문단을 함께 변경할 수 없습니다. 셀 단위로 수정하세요.".into());
+            }
+            let mut edits:Vec<(Range<usize>,String)>=Vec::new();
+            for k in i..=j{
+                let f=&self.fields[k];let runs=self.runs(&text[f.span.clone()],f.code);
+                let v=visible(&runs);let n=v.chars().count();
+                let lo=if k==i{a}else{f.part.start};let hi=if k==j{b}else{f.part.end};
+                if let Some((_,new))=edits.iter_mut().find(|(r,_)|*r==f.span){
+                    // Consecutive pieces of one long cell: combine using the
+                    // original run offsets below, not a shifted substring.
+                    let _=new;continue;
+                }
+                let end=self.fields[k..=j].iter().take_while(|g|g.span==f.span).last().map(|g|if g.span==last.span{b}else{g.part.end}).unwrap_or(hi);
+                let mut changed=v.clone();changed.replace_range(byte(&v,lo.min(n))..byte(&v,end.min(n)),"");
+                edits.push((f.span.clone(),serialize(&edited(&runs,&changed))));
+            }
+            let mut out=text.to_owned();for (range,value) in edits.into_iter().rev(){out.replace_range(range,&value);}out
+        }else{
+            if !self.scenario{
+                let blocks=document::blocks(text);let tables=table_rows(text,&blocks);
+                if (first.slot.block..=last.slot.block).any(|k|{
+                    blocks.get(k).is_some_and(|v|matches!(v.kind,Kind::Fence(_)|Kind::Rule))||
+                    tables.get(k).is_some_and(|v|v.is_some())
+                })||first.code!=last.code||self.fields[i..=j].iter().any(|f|f.code!=first.code){
+                    return Err("표 또는 코드 블록 경계는 유지해야 합니다.".into());
+                }
+            }
+            let left=if first.code{cut(&av,0,a).to_owned()}else{serialize(&fragment(&ar,0..a))};
+            let right=if last.code{cut(&bv,b,bv.chars().count()).to_owned()}else{serialize(&fragment(&br,b..bv.chars().count()))};
+            let inserted=if self.scenario||first.code{insert.to_owned()}else{escape(insert)};
+            let (end,suffix)=if self.scenario{
+                let line_end=|at:usize|text[at..].find(['\r','\n']).map(|n|at+n).unwrap_or(text.len());
+                (line_end(last.span.end),&text[first.span.end..line_end(first.span.end)])
+            }else{(last.span.end,"")};
+            let mut out=text.to_owned();out.replace_range(first.span.start..end,&format!("{left}{inserted}{right}{suffix}"));out
+        };
+        self.clear_selection();self.active=None;self.fields.clear();self.goal_x=None;
+        self.focus=Some(Focus{slot:first.slot,offset:a+len});
+        Ok(next)
+    }
     fn keyboard(&mut self,ui:&mut egui::Ui,text:&str)->Option<String>{
+        if ui.input(|i|i.events.iter().any(|e|matches!(e,Event::PointerButton{pressed:true,..}))){
+            self.clear_selection();
+        }
         let index=self.fields.iter().position(|f|ui.memory(|m|m.has_focus(f.id)))?;
+        if let Some((i,a,j,b))=self.selection_bounds().filter(|(i,a,j,b)|i!=j||a!=b){
+            let mut replacement=None;
+            let mut copied=false;
+            ui.input_mut(|input|input.events.retain(|event|{
+                match event{
+                    Event::Copy=>{copied=true;false}
+                    Event::Cut=>{copied=true;replacement=Some(String::new());false}
+                    Event::Paste(s)|Event::Text(s)=>{replacement=Some(s.clone());false}
+                    Event::Key{key:Key::Backspace|Key::Delete,pressed:true,modifiers,..} if *modifiers==Modifiers::NONE=>{
+                        replacement=Some(String::new());false
+                    }
+                    _=>true
+                }
+            }));
+            if copied{if let Some(s)=self.selection_text(){ui.ctx().copy_text(s);}}
+            if let Some(insert)=replacement{
+                match self.replace_selected(text,i,a,j,b,&insert){
+                    Ok(next)=>{ui.ctx().request_repaint();return Some(next);}
+                    Err(e)=>{self.edit_notice=Some(e);return None;}
+                }
+            }
+        }
         let field=self.fields[index].clone();
         let cursor=field.selection.unwrap_or_else(||{
             let c=field.galley.end();
@@ -618,8 +746,9 @@ impl State{
         ui.input_mut(|i|{
             i.events.retain(|event|{
                 if let Event::Key{key,pressed:true,modifiers,repeat,..}=event{
-                    if *modifiers==Modifiers::NONE && matches!(key,Key::ArrowUp|Key::ArrowDown|Key::ArrowLeft|Key::ArrowRight|Key::Insert|Key::Enter){
-                        if *key!=Key::Insert||!*repeat{pressed.push(*key);}
+                    let arrow=matches!(key,Key::ArrowUp|Key::ArrowDown|Key::ArrowLeft|Key::ArrowRight);
+                    if (*modifiers==Modifiers::NONE && (arrow||matches!(key,Key::Insert|Key::Enter|Key::Backspace|Key::Delete))) || (*modifiers==Modifiers::SHIFT&&arrow){
+                        if *key!=Key::Insert||!*repeat{pressed.push((*key,modifiers.shift,(*event).clone()));}
                         return false;
                     }
                 }true
@@ -628,10 +757,36 @@ impl State{
         let mut current=index;
         let mut cur=cursor.primary;
         let mut anchor=cursor.secondary;
-        for key in pressed{
+        for (key,shift,event) in pressed{
             if key==Key::Insert{self.overwrite=!self.overwrite;continue;}
             let f=&self.fields[current];
+            if matches!(key,Key::Backspace|Key::Delete){
+                let at=cur.ccursor.index;
+                let n=f.part.end-f.part.start;
+                if at==anchor.ccursor.index && ((key==Key::Backspace&&at==0)||(key==Key::Delete&&at==n)){
+                    let other=if key==Key::Backspace{current.checked_sub(1)}else{(current+1<self.fields.len()).then_some(current+1)};
+                    if let Some(other)=other{
+                        let g=&self.fields[other];
+                        if f.slot.cell.is_none()&&g.slot.cell.is_none(){
+                            let (i,a,j,b)=if key==Key::Backspace{(other,g.part.end,current,f.part.start)}else{(current,f.part.end,other,g.part.start)};
+                            // At a wrap boundary in the same source paragraph,
+                            // delete the adjacent grapheme rather than the break.
+                            let (a,b)=if f.span==g.span{
+                                let runs=self.runs(&text[f.span.clone()],f.code);let v=visible(&runs);
+                                if key==Key::Backspace{(grapheme_step(&v,a,false),b)}else{(a,grapheme_step(&v,b,true))}
+                            }else{(a,b)};
+                            match self.replace_selected(text,i,a,j,b,""){
+                                Ok(next)=>{ui.ctx().request_repaint();return Some(next);}
+                                Err(e)=>{self.edit_notice=Some(e);continue;}
+                            }
+                        }
+                    }
+                }
+                // Ordinary intra-field deletion uses egui's native behavior.
+                ui.input_mut(|input|input.events.push(event));continue;
+            }
             if key==Key::Enter{
+                self.clear_selection();
                 if f.slot.cell.is_some(){
                     // Enter in a table cell moves to the next editable cell,
                     // never injects a newline that breaks the pipe-table row.
@@ -651,7 +806,21 @@ impl State{
                 ui.ctx().request_repaint();
                 return Some(next);
             }
-            let moved=if matches!(key,Key::ArrowLeft|Key::ArrowRight)&&cur.ccursor.index!=anchor.ccursor.index{
+            let start=Focus{slot:f.slot,offset:f.part.start+anchor.ccursor.index};
+            if shift&&self.selection_anchor.is_none(){self.selection_anchor=Some(start);}
+            if !shift{
+                if let Some((i,a,j,b))=self.selection_bounds(){
+                    if i!=j||a!=b{
+                        let (k,off)=if matches!(key,Key::ArrowLeft|Key::ArrowUp){(i,a)}else{(j,b)};
+                        let g=&self.fields[k];
+                        self.focus=Some(Focus{slot:g.slot,offset:off});
+                        current=k;cur=g.galley.from_ccursor(egui::text::CCursor::new(off.saturating_sub(g.part.start)));anchor=cur;
+                        self.clear_selection();continue;
+                    }
+                }
+                self.clear_selection();
+            }
+            let moved=if !shift&&matches!(key,Key::ArrowLeft|Key::ArrowRight)&&cur.ccursor.index!=anchor.ccursor.index{
                 let at=if key==Key::ArrowLeft{cur.ccursor.index.min(anchor.ccursor.index)}else{cur.ccursor.index.max(anchor.ccursor.index)};
                 Some((current,at,None))
             }else{navigate(&self.fields,current,cur,key,self.goal_x)};
@@ -660,6 +829,7 @@ impl State{
                 cur=g.galley.from_ccursor(egui::text::CCursor::new(at));anchor=cur;
                 self.goal_x=x;
                 self.focus=Some(Focus{slot:g.slot,offset:g.part.start+at});
+                if shift{self.selection_head=self.focus;}
             }
         }
         // Apply focus before widgets draw. This also permits typing immediately
@@ -676,6 +846,7 @@ impl State{
     pub fn draw(&mut self,ui:&mut egui::Ui,text:&str,settings:PageSettings)->Option<String>{
         if let Some(next)=self.keyboard(ui,text){return Some(next);}
         self.next_fields.clear();
+        if let Some(message)=self.edit_notice.clone(){ui.horizontal(|ui|{ui.label(message);if ui.button("확인").clicked(){self.edit_notice=None;}});}
 
         if let Some((range,value))=self.toolbar(ui,text){let mut next=text.to_owned();next.replace_range(range,&value);self.active=None;return Some(next);}
         let mut blocks=if self.scenario{
