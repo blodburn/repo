@@ -648,7 +648,7 @@ impl State{
                 let prev=&self.fields[k-1];
                 if prev.span!=f.span{result.push(if prev.slot.block==f.slot.block{'\t'}else{'\n'});}
             }
-            result.push_str(cut(&f.galley.job.text,start,end));
+            result.push_str(cut(&f.galley.job.text,start.min(end),end));
         }
         Some(result)
     }
@@ -672,21 +672,30 @@ impl State{
             if !insert.is_empty()||self.fields[i..=j].iter().any(|f|f.slot.cell.is_none()){
                 return Err("표와 문단을 함께 변경할 수 없습니다. 셀 단위로 수정하세요.".into());
             }
-            let mut edits:Vec<(Range<usize>,String)>=Vec::new();
+            let mut spans:Vec<(Range<usize>,Vec<Range<usize>>)>=Vec::new();
             for k in i..=j{
-                let f=&self.fields[k];let runs=self.runs(&text[f.span.clone()],f.code);
-                let v=visible(&runs);let n=v.chars().count();
+                let f=&self.fields[k];
                 let lo=if k==i{a}else{f.part.start};let hi=if k==j{b}else{f.part.end};
-                if let Some((_,new))=edits.iter_mut().find(|(r,_)|*r==f.span){
-                    // Consecutive pieces of one long cell: combine using the
-                    // original run offsets below, not a shifted substring.
-                    let _=new;continue;
-                }
-                let end=self.fields[k..=j].iter().take_while(|g|g.span==f.span).last().map(|g|if g.span==last.span{b}else{g.part.end}).unwrap_or(hi);
-                let mut changed=v.clone();changed.replace_range(byte(&v,lo.min(n))..byte(&v,end.min(n)),"");
-                edits.push((f.span.clone(),serialize(&edited(&runs,&changed))));
+                if let Some((_,ranges))=spans.iter_mut().find(|(r,_)|*r==f.span){ranges.push(lo..hi);}
+                else{spans.push((f.span.clone(),vec![lo..hi]));}
             }
-            let mut out=text.to_owned();for (range,value) in edits.into_iter().rev(){out.replace_range(range,&value);}out
+            // Source order may differ from visual order when long table cells
+            // are split across pages. Apply every source edit in reverse order.
+            spans.sort_by_key(|(r,_)|std::cmp::Reverse(r.start));
+            let mut out=text.to_owned();
+            for (span,mut ranges) in spans{
+                let runs=self.runs(&text[span.clone()],false);let v=visible(&runs);let n=v.chars().count();
+                ranges.sort_by_key(|r|r.start);
+                let mut merged:Vec<Range<usize>>=Vec::new();
+                for r in ranges{
+                    if let Some(last)=merged.last_mut().filter(|last|r.start<=last.end){last.end=last.end.max(r.end);}
+                    else{merged.push(r);}
+                }
+                let mut changed=v.clone();
+                for range in merged.into_iter().rev(){changed.replace_range(byte(&v,range.start.min(n))..byte(&v,range.end.min(n)),"");}
+                out.replace_range(span,&serialize(&edited(&runs,&changed)));
+            }
+            out
         }else{
             if !self.scenario{
                 let blocks=document::blocks(text);let tables=table_rows(text,&blocks);
@@ -1009,6 +1018,45 @@ mod tests{
         assert_eq!(actual,"1. 항목\n2. \n");assert_eq!(advance,1);
         assert_eq!(grapheme_step("가👩‍💻나",1,true),4);
         assert_eq!(grapheme_step("가👩‍💻나",4,false),1);
+    }
+    #[test]
+    fn both_modes_select_and_merge_across_paragraphs(){
+        for scenario in [false,true]{
+            let ctx=egui::Context::default();let mut state=State::default();
+            let original=if scenario{"@@ 가나 @@\n## 다라 ##"}else{"가나\n다라"};
+            let expected=if scenario{"@@ 가X라 @@"}else{"가X라"};
+            let merged=if scenario{"@@ 가나다라 @@"}else{"가나다라"};
+            let mut text=original.to_owned();let mut time=0.0;
+            let mut frame=|state:&mut State,text:&mut String,events:Vec<Event>|{
+                time+=0.1;
+                let _=ctx.run(egui::RawInput{time:Some(time),events,focused:true,
+                    screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1000.0,800.0))),..Default::default()},|ctx|{
+                    state.filter_input(ctx);
+                    egui::CentralPanel::default().show(ctx,|ui|{
+                        let next=if scenario{state.draw_scenario(ui,text,PageSettings::default())}else{state.draw(ui,text,PageSettings::default())};
+                        if let Some(next)=next{*text=next;}
+                    });
+                });
+            };
+            let key=|key,modifiers|Event::Key{key,physical_key:Some(key),pressed:true,repeat:false,modifiers};
+            frame(&mut state,&mut text,vec![]);
+            set_cursor(&ctx,state.fields[0].id,1,1);frame(&mut state,&mut text,vec![]);
+            for _ in 0..3{frame(&mut state,&mut text,vec![key(Key::ArrowRight,Modifiers::SHIFT)]);}
+            assert_eq!(state.selection_text().as_deref(),Some("나\n다"));
+            frame(&mut state,&mut text,vec![Event::Text("X".into())]);
+            frame(&mut state,&mut text,vec![]);
+            assert_eq!(text,expected);
+            state.invalidate();text=original.to_owned();frame(&mut state,&mut text,vec![]);
+            set_cursor(&ctx,state.fields[1].id,0,0);frame(&mut state,&mut text,vec![]);
+            frame(&mut state,&mut text,vec![key(Key::Backspace,Modifiers::NONE)]);
+            frame(&mut state,&mut text,vec![]);
+            assert_eq!(text,merged);
+            state.invalidate();text=original.to_owned();frame(&mut state,&mut text,vec![]);
+            set_cursor(&ctx,state.fields[0].id,2,2);frame(&mut state,&mut text,vec![]);
+            frame(&mut state,&mut text,vec![key(Key::Delete,Modifiers::NONE)]);
+            frame(&mut state,&mut text,vec![]);
+            assert_eq!(text,merged);
+        }
     }
     #[test]
     fn visual_keyboard_crosses_rows_and_preserves_table_column(){
