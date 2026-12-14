@@ -210,9 +210,9 @@ fn styled(runs:&[Run],sel:Range<usize>,mark:Mark)->Vec<Run>{
 }
 
 #[derive(Clone,Debug)]
-struct Cell{span:Range<usize>,align:egui::Align}
+pub(crate) struct Cell{pub span:Range<usize>,pub align:egui::Align}
 #[derive(Clone,Debug)]
-struct TableRow{cells:Vec<Cell>,header:bool,skip:bool}
+pub(crate) struct TableRow{pub cells:Vec<Cell>,pub header:bool,pub skip:bool,pub group:usize}
 fn split_cells(line:&str)->Vec<Range<usize>>{
     let mut ends=Vec::new();let mut escape=false;
     for (i,c) in line.char_indices(){
@@ -234,7 +234,7 @@ fn align(s:&str)->Option<egui::Align>{
     if inner.is_empty()||!inner.bytes().all(|b|b==b'-'){return None;}
     Some(if s.starts_with(':')&&s.ends_with(':'){egui::Align::Center}else if s.ends_with(':'){egui::Align::Max}else{egui::Align::Min})
 }
-fn table_rows(text:&str,blocks:&[Block])->Vec<Option<TableRow>>{
+pub(crate) fn table_rows(text:&str,blocks:&[Block])->Vec<Option<TableRow>>{
     let mut out=vec![None;blocks.len()];let mut i=0;
     let line=|n:usize|text[blocks[n].range.clone()].trim_end_matches(['\r','\n']);
     let allowed=|n:usize|!matches!(blocks[n].kind,Kind::Code(_)|Kind::Fence(_)|Kind::Blank);
@@ -243,16 +243,62 @@ fn table_rows(text:&str,blocks:&[Block])->Vec<Option<TableRow>>{
         let head=split_cells(line(i));let sep=split_cells(line(i+1));
         let alignments:Option<Vec<_>>=sep.iter().map(|s|align(&line(i+1)[s.clone()])).collect();
         let Some(al)=alignments.filter(|a|!a.is_empty()&&a.len()==head.len())else{i+=1;continue;};
+        let group=i;
         let row=|n:usize,parts:Vec<Range<usize>>,header:bool|{
             let offset=blocks[n].range.start;
-            TableRow{cells:parts.into_iter().zip(al.iter()).map(|(r,a)|Cell{span:offset+r.start..offset+r.end,align:*a}).collect(),header,skip:false}
+            TableRow{group,cells:parts.into_iter().zip(al.iter()).map(|(r,a)|Cell{span:offset+r.start..offset+r.end,align:*a}).collect(),header,skip:false}
         };
-        out[i]=Some(row(i,head,true));out[i+1]=Some(TableRow{cells:Vec::new(),header:false,skip:true});i+=2;
+        out[i]=Some(row(i,head,true));out[i+1]=Some(TableRow{group,cells:Vec::new(),header:false,skip:true});i+=2;
         while i<blocks.len()&&allowed(i){
             let parts=split_cells(line(i));if parts.len()!=al.len(){break;}
             out[i]=Some(row(i,parts,false));i+=1;
         }
     }out
+}
+
+pub(crate) type TableWidths=std::collections::BTreeMap<usize,Vec<f32>>;
+pub(crate) fn column_widths(width:f32,count:usize,custom:Option<&Vec<f32>>)->Vec<f32>{
+    if count==0{return Vec::new();}
+    let equal=vec![width/count as f32;count];
+    let Some(weights)=custom.filter(|v|v.len()==count&&v.iter().all(|n|n.is_finite()&&*n>0.0))else{return equal;};
+    let total: f32=weights.iter().sum();
+    if total<=0.0{return equal;}
+    weights.iter().map(|n|width*n/total).collect()
+}
+pub(crate) fn table_text(raw:&str)->String{visible(&parse(raw))}
+#[derive(Clone,Copy)]
+enum TableAction{RowAfter,DeleteRow,ColumnAfter,DeleteColumn,Align(egui::Align)}
+fn table_edit(text:&str,blocks:&[Block],tables:&[Option<TableRow>],block:usize,col:usize,action:TableAction)->Option<(Range<usize>,String)>{
+    let row=tables.get(block)?.as_ref()?;
+    if row.skip||col>=row.cells.len(){return None;}
+    let group=row.group;
+    let end=(group..tables.len()).take_while(|i|tables[*i].as_ref().is_some_and(|r|r.group==group)).last()?;
+    let mut alignments=tables[group].as_ref()?.cells.iter().map(|c|c.align).collect::<Vec<_>>();
+    let mut rows=(group..=end).filter(|i|*i!=group+1).map(|i|{
+        tables[i].as_ref().unwrap().cells.iter().map(|c|text[c.span.clone()].to_owned()).collect::<Vec<_>>()
+    }).collect::<Vec<_>>();
+    let row_index=if block==group{0}else{block-group-1};
+    match action{
+        TableAction::RowAfter=>rows.insert(row_index+1,vec![String::new();alignments.len()]),
+        TableAction::DeleteRow if row_index>0=>{rows.remove(row_index);},
+        TableAction::ColumnAfter=>{
+            alignments.insert(col+1,egui::Align::Min);
+            for row in &mut rows{row.insert(col+1,String::new());}
+        }
+        TableAction::DeleteColumn if alignments.len()>1=>{
+            alignments.remove(col);for row in &mut rows{row.remove(col);}
+        }
+        TableAction::Align(a)=>alignments[col]=a,
+        _=>return None,
+    }
+    let range=blocks[group].range.start..blocks[end].range.end;
+    let eol=if text[range.clone()].contains("\r\n"){"\r\n"}else{"\n"};
+    let ending=if text[range.clone()].ends_with('\n'){eol}else{""};
+    let row=|v:&[String]|format!("| {} |",v.join(" | "));
+    let sep=alignments.iter().map(|a|match a{egui::Align::Min=>"---",egui::Align::Center=>":---:",egui::Align::Max=>"---:"}.to_owned()).collect::<Vec<_>>();
+    let mut output=vec![row(&rows[0]),row(&sep)];
+    output.extend(rows[1..].iter().map(|r|row(r)));
+    Some((range,format!("{}{ending}",output.join(eol))))
 }
 
 #[derive(Clone,Debug)]
@@ -275,6 +321,7 @@ pub struct State{
     pub overwrite:bool,ime:crate::ManuscriptIme,
     scenario:bool,source_jump:Option<(usize,usize)>,scroll_target:Option<egui::Id>,
     selection_anchor:Option<Focus>,selection_head:Option<Focus>,edit_notice:Option<String>,
+    table_widths:TableWidths, table_target:Option<(usize,usize)>,
 }
 
 fn grapheme_step(s:&str,at:usize,forward:bool)->usize{
@@ -374,6 +421,7 @@ fn navigate(fields:&[NavField],index:usize,cursor:egui::epaint::text::cursor::Cu
 }
 
 impl State{
+    pub fn table_widths(&self)->&TableWidths{&self.table_widths}
     pub fn owns_focus(&self,ctx:&egui::Context)->bool{ctx.memory(|m|self.fields.iter().any(|f|m.has_focus(f.id)))}
     pub fn request_source_selection(&mut self,selection:(usize,usize)){self.source_jump=Some(selection);self.goal_x=None;}
     pub fn source_selection(&self,ctx:&egui::Context,text:&str)->Option<(usize,usize)>{
@@ -430,7 +478,7 @@ impl State{
             }job.append(&r.visible,0.0,fmt);
         }job
     }
-    pub fn invalidate(&mut self){self.active=None;self.fields.clear();self.next_fields.clear();self.focus=None;self.goal_x=None;self.source_jump=None;self.scroll_target=None;self.selection_anchor=None;self.selection_head=None;self.ime=Default::default();self.session=self.session.wrapping_add(1);}
+    pub fn invalidate(&mut self){self.active=None;self.fields.clear();self.next_fields.clear();self.focus=None;self.goal_x=None;self.source_jump=None;self.scroll_target=None;self.selection_anchor=None;self.selection_head=None;self.table_target=None;self.table_widths.clear();self.ime=Default::default();self.session=self.session.wrapping_add(1);}
     pub fn filter_input(&mut self,ctx:&egui::Context)->bool{
         let owns=ctx.memory(|m|self.fields.iter().any(|f|m.has_focus(f.id)));
         ctx.input_mut(|i|self.ime.filter(&mut i.events,owns))
@@ -441,7 +489,7 @@ impl State{
     }
     fn field(&mut self,ui:&mut egui::Ui,text:&str,span:Range<usize>,part:Range<usize>,id:egui::Id,slot:Slot,font:FontId,header:bool,raw_code:bool,prefix:Option<String>,width:f32,alignment:egui::Align,cell:bool)->Option<(Range<usize>,String)>{
         let raw=&text[span.clone()];
-        let runs=self.runs(raw,raw_code);
+        let runs=if cell{parse(raw)}else{self.runs(raw,raw_code)};
         let all=visible(&runs);
         let shown=fragment(&runs,part.clone());
         let mut value=visible(&shown);
@@ -519,6 +567,7 @@ impl State{
         if output.response.clicked(){self.goal_x=None;}
         if output.response.has_focus(){
             let selection=output.cursor_range.map(|r|r.as_sorted_char_range()).unwrap_or(0..0);
+            self.table_target=slot.cell.map(|j|(slot.block,j));
             self.active=Some(Field{span:span.clone(),prefix,raw_code,selection:(part.start+selection.start)..(part.start+selection.end)});
         }
         if output.response.changed(){
@@ -528,7 +577,7 @@ impl State{
             full.replace_range(a..b,&value);
             // Pasted multi-line text must not wrap multiple paragraphs inside
             // a single emphasis marker. Split the serialized runs per line.
-            let new=if self.scenario{serialize(&edited(&runs,&full))}else if raw_code{full}else if full.contains('\n'){
+            let new=if self.scenario||cell{serialize(&edited(&runs,&full))}else if raw_code{full}else if full.contains('\n'){
                 let result=edited(&runs,&full);
                 let mut lines=vec![String::new()];
                 for run in result{
@@ -551,6 +600,10 @@ impl State{
     fn toolbar(&mut self,ui:&mut egui::Ui,text:&str)->Option<(Range<usize>,String)>{
         let mut op=None;
         let mut block_op=None;
+        let mut table_op=None;
+        let mut add_table=false;
+        let blocks=document::blocks(text);let tables=table_rows(text,&blocks);
+        let table_target=self.table_target.and_then(|(i,j)|tables.get(i)?.as_ref().filter(|r|!r.skip&&j<r.cells.len()).map(|r|(i,j,r.group,r.cells.len(),r.header)));
         let faces=ui.fonts(|f|f.families()).into_iter().filter_map(|f|match f{FontFamily::Name(n) if n.starts_with("repo-face:")=>Some(n.to_string()),_=>None}).collect::<Vec<_>>();
         if self.face.as_ref().is_some_and(|n|!faces.contains(n)){self.face=None;}
         ui.horizontal_wrapped(|ui|{
@@ -573,12 +626,34 @@ impl State{
             for &(label,kind) in kinds{
                 if ui.button(label).clicked(){block_op=Some(kind);}
             }
+            ui.menu_button("표",|ui|{
+                if ui.button("표 삽입 (3열 × 3행)").clicked(){add_table=true;ui.close_menu();}
+                if let Some((_,_,group,count,header))=table_target{
+                    for (label,action,enabled) in [("아래 행 추가",TableAction::RowAfter,true),("현재 행 삭제",TableAction::DeleteRow,!header),("오른쪽 열 추가",TableAction::ColumnAfter,true),("현재 열 삭제",TableAction::DeleteColumn,count>1),("왼쪽 정렬",TableAction::Align(egui::Align::Min),true),("가운데 정렬",TableAction::Align(egui::Align::Center),true),("오른쪽 정렬",TableAction::Align(egui::Align::Max),true)]{
+                        if ui.add_enabled(enabled,egui::Button::new(label)).clicked(){table_op=Some(action);ui.close_menu();}
+                    }
+                    if ui.button("열 너비 균등 분배").clicked(){self.table_widths.remove(&group);ui.close_menu();}
+                }else{ui.small("셀을 선택하면 행·열 메뉴가 활성화됩니다.");}
+            });
             if !self.scenario{
                 for (label,mark) in [("B",Mark::Bold),("I",Mark::Italic),("S",Mark::Strike),("Code",Mark::Code)]{
                     if ui.button(label).clicked(){op=Some(mark);}
                 }
             }
         });
+        if add_table{
+            let eol=if text.contains("\r\n"){"\r\n"}else{"\n"};
+            let at=text.len();
+            let prefix=if text.is_empty(){String::new()}else{format!("{eol}{eol}")};
+            let table=["| 항목 1 | 항목 2 | 항목 3 |","| --- | --- | --- |","|  |  |  |","|  |  |  |"].join(eol);
+            self.table_target=None;self.clear_selection();self.fields.clear();
+            return Some((at..at,format!("{prefix}{table}{eol}")));
+        }
+        if let (Some(action),Some((i,j,group,_,_)))=(table_op,table_target){
+            if let Some(edit)=table_edit(text,&blocks,&tables,i,j,action){
+                self.table_widths.remove(&group);self.table_target=None;self.clear_selection();self.fields.clear();return Some(edit);
+            }
+        }
         if let (Some(prefix),Some(field))=(block_op,self.active.as_ref()){
             if let Some(old)=&field.prefix{
                 let start=field.span.start.saturating_sub(old.len());
@@ -657,8 +732,10 @@ impl State{
     // delimiters or turn adjacent paragraphs into a malformed table/fence.
     fn replace_selected(&mut self,text:&str,i:usize,a:usize,j:usize,b:usize,insert:&str)->Result<String,String>{
         let first=self.fields[i].clone();let last=self.fields[j].clone();
-        let ar=self.runs(text.get(first.span.clone()).ok_or("문서가 변경되었습니다.")?,first.code);
-        let br=self.runs(text.get(last.span.clone()).ok_or("문서가 변경되었습니다.")?,last.code);
+        let raw_a=text.get(first.span.clone()).ok_or("문서가 변경되었습니다.")?;
+        let raw_b=text.get(last.span.clone()).ok_or("문서가 변경되었습니다.")?;
+        let ar=if first.slot.cell.is_some(){parse(raw_a)}else{self.runs(raw_a,first.code)};
+        let br=if last.slot.cell.is_some(){parse(raw_b)}else{self.runs(raw_b,last.code)};
         let av=visible(&ar);let bv=visible(&br);
         let a=a.min(av.chars().count());let b=b.min(bv.chars().count());
         if insert.contains(['\r','\n']){return Err("여러 문단 선택에는 한 줄 텍스트만 붙일 수 있습니다.".into());}
@@ -684,7 +761,7 @@ impl State{
             spans.sort_by_key(|(r,_)|std::cmp::Reverse(r.start));
             let mut out=text.to_owned();
             for (span,mut ranges) in spans{
-                let runs=self.runs(&text[span.clone()],false);let v=visible(&runs);let n=v.chars().count();
+                let runs=parse(&text[span.clone()]);let v=visible(&runs);let n=v.chars().count();
                 ranges.sort_by_key(|r|r.start);
                 let mut merged:Vec<Range<usize>>=Vec::new();
                 for r in ranges{
@@ -857,24 +934,24 @@ impl State{
         self.next_fields.clear();
         if let Some(message)=self.edit_notice.clone(){ui.horizontal(|ui|{ui.label(message);if ui.button("확인").clicked(){self.edit_notice=None;}});}
 
-        if let Some((range,value))=self.toolbar(ui,text){let mut next=text.to_owned();next.replace_range(range,&value);self.active=None;return Some(next);}
+        if let Some((range,value))=self.toolbar(ui,text){let mut next=text.to_owned();next.replace_range(range,&value);self.active=None;self.fields.clear();self.clear_selection();ui.ctx().request_repaint();return Some(next);}
         let mut blocks=if self.scenario{
             let mut at=0;
-            let mut rows:Vec<Block>=text.split_inclusive('\n').map(|s|{let range=at..at+s.len();at+=s.len();Block{range,kind:Kind::Paragraph}}).collect();
+            let mut rows:Vec<Block>=text.split_inclusive('\n').map(|s|{let range=at..at+s.len();at+=s.len();Block{range,kind:if s.trim().is_empty(){Kind::Blank}else{Kind::Paragraph}}}).collect();
             if rows.is_empty(){rows.push(Block{range:0..0,kind:Kind::Blank});}rows
         }else{document::blocks(text)};
         if text.ends_with('\n') {blocks.push(Block{range:text.len()..text.len(),kind:Kind::Blank});}
-        let tables=if self.scenario{vec![None;blocks.len()]}else{table_rows(text,&blocks)};
+        let tables=table_rows(text,&blocks);
         let width=settings.width();
         let capacity=(settings.height()-12.0).max(40.0);
         let mut pieces=Vec::<Piece>::new();
         for (i,b) in blocks.iter().enumerate(){
             if let Some(row)=&tables[i]{
                 if row.skip{continue;}
-                let cw=width/row.cells.len().max(1) as f32;
-                let parts:Vec<_>=row.cells.iter().map(|c|{
+                let widths=column_widths(width,row.cells.len(),self.table_widths.get(&row.group));
+                let parts:Vec<_>=row.cells.iter().enumerate().map(|(j,c)|{
                     let runs=parse(&text[c.span.clone()]);
-                    self.split(ui,&runs,&self.font(false,0),row.header,cw-10.0,capacity-14.0)
+                    self.split(ui,&runs,&self.font(false,0),row.header,widths[j]-10.0,capacity-14.0)
                 }).collect();
                 let count=parts.iter().map(Vec::len).max().unwrap_or(1);
                 for part in 0..count{
@@ -910,9 +987,12 @@ impl State{
                         let b=&blocks[i];let id=egui::Id::new(("rich-doc",self.scenario,self.session,i,piece.part));
                         let (rect,_)=ui.allocate_exact_size(egui::vec2(width,piece.height),egui::Sense::hover());
                         if let Some(row)=&tables[i]{
-                            let cw=width/row.cells.len().max(1) as f32;
+                            let widths=column_widths(width,row.cells.len(),self.table_widths.get(&row.group));
+                            let mut x=rect.left();
                             for (j,c) in row.cells.iter().enumerate(){
-                                let cell=egui::Rect::from_min_size(rect.min+egui::vec2(cw*j as f32,0.0),egui::vec2(cw,rect.height()));
+                                let cw=widths[j];
+                                let cell=egui::Rect::from_min_size(egui::pos2(x,rect.top()),egui::vec2(cw,rect.height()));
+                                x+=cw;
                                 let fill=if row.header{ui.visuals().faint_bg_color}else{Color32::TRANSPARENT};
                                 ui.painter().rect_filled(cell,0.0,fill);
                                 ui.painter().rect_stroke(cell,0.0,egui::Stroke::new(0.7_f32,ui.visuals().widgets.noninteractive.bg_stroke.color),egui::StrokeKind::Inside);
@@ -921,6 +1001,25 @@ impl State{
                                 child.set_clip_rect(inner.intersect(ui.clip_rect()));
                                 if piece.part>0&&piece.ranges[j].is_empty(){continue;}
                                 if let Some(v)=self.field(&mut child,text,c.span.clone(),piece.ranges[j].clone(),id.with(j),Slot{block:i,part:piece.part,cell:Some(j)},self.font(false,0),row.header,false,None,inner.width(),c.align,true){change=Some(v);}
+                            }
+                            if row.header&&piece.part==0&&widths.len()>1{
+                                let mut at=rect.left();
+                                for j in 0..widths.len()-1{
+                                    at+=widths[j];
+                                    let handle=egui::Rect::from_center_size(egui::pos2(at,rect.center().y),egui::vec2(8.0,rect.height()));
+                                    let drag=ui.interact(handle,id.with(("resize",j)),egui::Sense::drag()).on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+                                    if drag.dragged(){
+                                        let mut sizes=widths.clone();
+                                        let min=(width/widths.len() as f32*0.35).max(10.0);
+                                        let delta=ui.input(|i|i.pointer.delta().x);
+                                        let lo=min-sizes[j];let hi=sizes[j+1]-min;
+                                        if lo<=hi{
+                                            let delta=delta.clamp(lo,hi);sizes[j]+=delta;sizes[j+1]-=delta;
+                                            self.table_widths.insert(row.group,sizes.iter().map(|w|w/width).collect());
+                                            ui.ctx().request_repaint();
+                                        }
+                                    }
+                                }
                             }
                             continue;
                         }
@@ -1117,6 +1216,23 @@ mod tests{
                 assert!(state.draw(ui,&text,PageSettings{top:35.0,bottom:35.0,left:35.0,right:35.0}).is_none());
             });
         });
+    }
+    #[test]
+    fn table_structure_actions_preserve_alignment_and_escaped_content(){
+        let s="| 이름 | 값 |\n| :--- | ---: |\n| A\\|B | 100 |\n";
+        let apply=|text:&str,block,col,action|{
+            let blocks=document::blocks(text);let tables=table_rows(text,&blocks);
+            let (r,v)=table_edit(text,&blocks,&tables,block,col,action).unwrap();
+            let mut next=text.to_owned();next.replace_range(r,&v);next
+        };
+        let s=apply(s,2,0,TableAction::RowAfter);
+        let s=apply(&s,2,0,TableAction::ColumnAfter);
+        assert!(s.contains("| --- | --- | ---: |"));
+        assert!(s.contains("A\\|B"));
+        let s=apply(&s,3,1,TableAction::DeleteRow);
+        let s=apply(&s,2,1,TableAction::DeleteColumn);
+        assert_eq!(s,"| 이름 | 값 |\n| --- | ---: |\n| A\\|B | 100 |\n");
+        assert_eq!(column_widths(300.0,2,Some(&vec![1.0,2.0])),vec![100.0,200.0]);
     }
     #[test]
     fn tables_group_rows_and_retain_escaped_pipes(){
