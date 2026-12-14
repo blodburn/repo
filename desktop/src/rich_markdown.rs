@@ -310,7 +310,7 @@ struct Slot{block:usize,part:usize,cell:Option<usize>}
 struct NavField{
     slot:Slot,id:egui::Id,span:Range<usize>,part:Range<usize>,
     prefix:Option<String>,code:bool,galley:Arc<egui::Galley>,origin:egui::Pos2,
-    selection:Option<egui::text::CursorRange>,
+    selection:Option<egui::text::CursorRange>,hit_rect:egui::Rect,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 struct Focus{slot:Slot,offset:usize}
@@ -322,6 +322,7 @@ pub struct State{
     scenario:bool,source_jump:Option<(usize,usize)>,scroll_target:Option<egui::Id>,
     selection_anchor:Option<Focus>,selection_head:Option<Focus>,edit_notice:Option<String>,
     table_widths:TableWidths, table_target:Option<(usize,usize)>,
+    mouse_anchor:Option<Focus>,mouse_crossed:bool,
 }
 
 fn grapheme_step(s:&str,at:usize,forward:bool)->usize{
@@ -478,7 +479,7 @@ impl State{
             }job.append(&r.visible,0.0,fmt);
         }job
     }
-    pub fn invalidate(&mut self){self.active=None;self.fields.clear();self.next_fields.clear();self.focus=None;self.goal_x=None;self.source_jump=None;self.scroll_target=None;self.selection_anchor=None;self.selection_head=None;self.table_target=None;self.table_widths.clear();self.ime=Default::default();self.session=self.session.wrapping_add(1);}
+    pub fn invalidate(&mut self){self.active=None;self.fields.clear();self.next_fields.clear();self.focus=None;self.goal_x=None;self.source_jump=None;self.scroll_target=None;self.selection_anchor=None;self.selection_head=None;self.table_target=None;self.table_widths.clear();self.mouse_anchor=None;self.mouse_crossed=false;self.ime=Default::default();self.session=self.session.wrapping_add(1);}
     pub fn filter_input(&mut self,ctx:&egui::Context)->bool{
         let owns=ctx.memory(|m|self.fields.iter().any(|f|m.has_focus(f.id)));
         ctx.input_mut(|i|self.ime.filter(&mut i.events,owns))
@@ -563,7 +564,7 @@ impl State{
             }
         }
         self.next_fields.push(NavField{slot,id,span:span.clone(),part:part.clone(),prefix:prefix.clone(),code:raw_code,
-            galley:output.galley.clone(),origin:output.galley_pos,selection:output.cursor_range});
+            galley:output.galley.clone(),origin:output.galley_pos,selection:output.cursor_range,hit_rect:output.response.rect.intersect(ui.clip_rect())});
         if output.response.clicked(){self.goal_x=None;}
         if output.response.has_focus(){
             let selection=output.cursor_range.map(|r|r.as_sorted_char_range()).unwrap_or(0..0);
@@ -738,7 +739,45 @@ impl State{
         let br=if last.slot.cell.is_some(){parse(raw_b)}else{self.runs(raw_b,last.code)};
         let av=visible(&ar);let bv=visible(&br);
         let a=a.min(av.chars().count());let b=b.min(bv.chars().count());
-        if insert.contains(['\r','\n']){return Err("여러 문단 선택에는 한 줄 텍스트만 붙일 수 있습니다.".into());}
+        if insert.contains(['\r','\n']){
+            if self.fields[i..=j].iter().any(|f|f.slot.cell.is_some()){
+                return Err("표에는 여러 줄을 직접 붙일 수 없습니다. 셀 단위로 붙이세요.".into());
+            }
+            if !self.scenario{
+                let blocks=document::blocks(text);
+                if (first.slot.block..=last.slot.block).any(|k|blocks.get(k).is_some_and(|v|matches!(v.kind,Kind::Fence(_)|Kind::Rule)))||
+                    self.fields[i..=j].iter().any(|f|f.code!=first.code){
+                    return Err("코드 블록 경계는 유지해야 합니다.".into());
+                }
+            }
+            let eol=if text.contains("\r\n"){"\r\n"}else{"\n"};
+            let insert=insert.replace("\r\n","\n").replace('\r',"\n");
+            let lines:Vec<_>=insert.split('\n').collect();
+            let left=if first.code{cut(&av,0,a).to_owned()}else{serialize(&fragment(&ar,0..a))};
+            let right=if last.code{cut(&bv,b,bv.chars().count()).to_owned()}else{serialize(&fragment(&br,b..bv.chars().count()))};
+            let prefix=first.prefix.as_deref().unwrap_or("");
+            let line_end=|at:usize|text[at..].find(['\r','\n']).map(|n|at+n).unwrap_or(text.len());
+            let (end,suffix,following)=if self.scenario{
+                let end=line_end(last.span.end);
+                let suffix=&text[first.span.end..line_end(first.span.end)];
+                let kind=parse_line(&text[first.span.start.saturating_sub(prefix.len())..line_end(first.span.end)]).kind;
+                let follow=if matches!(kind,ElementKind::Dialogue|ElementKind::Description|ElementKind::Narration|ElementKind::Note){prefix}else{""};
+                (end,suffix,follow)
+            }else{(last.span.end,"","")};
+            let sep=if self.scenario||first.code||prefix.trim_start().starts_with('#'){eol.to_owned()}else{format!("{eol}{eol}")};
+            let mut replacement=String::new();
+            for (k,line) in lines.iter().enumerate(){
+                if k==0{replacement.push_str(&left);}else{replacement.push_str(&sep);replacement.push_str(following);}
+                if self.scenario||first.code{replacement.push_str(line);}else{replacement.push_str(&escape(line));}
+                if k+1==lines.len(){replacement.push_str(&right);}
+                if k==0||!following.is_empty(){replacement.push_str(suffix);}
+            }
+            let mut out=text.to_owned();out.replace_range(first.span.start..end,&replacement);
+            let advance=(lines.len()-1)*if sep==eol{1}else{2};
+            self.clear_selection();self.active=None;self.fields.clear();self.goal_x=None;
+            self.focus=Some(Focus{slot:Slot{block:first.slot.block+advance,part:0,cell:None},offset:lines.last().unwrap_or(&"").chars().count()});
+            return Ok(out);
+        }
         let len=insert.chars().count();
         let next=if first.span==last.span{
             let mut v=av.clone();v.replace_range(byte(&av,a)..byte(&av,b),insert);
@@ -797,9 +836,26 @@ impl State{
         Ok(next)
     }
     fn keyboard(&mut self,ui:&mut egui::Ui,text:&str)->Option<String>{
-        if ui.input(|i|i.events.iter().any(|e|matches!(e,Event::PointerButton{pressed:true,..}))){
-            self.clear_selection();
+        // Use previous frame's actual text hit rectangles. Keep the native
+        // single-field selection until a primary-button drag crosses a field.
+        let (pressed,released,down,pos)=ui.input(|i|(i.pointer.button_pressed(egui::PointerButton::Primary),i.pointer.button_released(egui::PointerButton::Primary),i.pointer.primary_down(),i.pointer.interact_pos()));
+        let hit=pos.and_then(|p|self.fields.iter().find(|f|f.hit_rect.contains(p)).map(|f|{
+            let at=f.galley.cursor_from_pos(p-f.origin).ccursor.index.min(f.part.end-f.part.start);
+            (Focus{slot:f.slot,offset:f.part.start+at},f.id,at)
+        }));
+        if pressed{
+            self.clear_selection();self.mouse_crossed=false;self.mouse_anchor=hit.map(|(f,_,_)|f);
         }
+        if (down||released)&&!pressed{
+            if let (Some(anchor),Some((head,id,at)))=(self.mouse_anchor,hit){
+                if anchor.slot!=head.slot||self.mouse_crossed{
+                    self.mouse_crossed=true;self.selection_anchor=Some(anchor);self.selection_head=Some(head);
+                    set_cursor(ui.ctx(),id,at,at);
+                    self.goal_x=None;
+                }
+            }
+        }
+        if released{self.mouse_anchor=None;self.mouse_crossed=false;}
         let index=self.fields.iter().position(|f|ui.memory(|m|m.has_focus(f.id)))?;
         if ui.input_mut(|i|i.consume_key(Modifiers::COMMAND,Key::A)){
             if let (Some(first),Some(last))=(self.fields.first(),self.fields.last()){
@@ -840,6 +896,20 @@ impl State{
             let c=field.galley.end();
             egui::text::CursorRange{primary:c,secondary:c}
         });
+        if field.slot.cell.is_none(){
+            let mut paste=None;
+            ui.input_mut(|i|i.events.retain(|e|{
+                if let Event::Paste(s)=e{if s.contains(['\r','\n']){paste=Some(s.clone());return false;}}true
+            }));
+            if let Some(paste)=paste{
+                let a=field.part.start+cursor.primary.ccursor.index.min(cursor.secondary.ccursor.index);
+                let b=field.part.start+cursor.primary.ccursor.index.max(cursor.secondary.ccursor.index);
+                match self.replace_selected(text,index,a,index,b,&paste){
+                    Ok(next)=>{ui.ctx().request_repaint();return Some(next);}
+                    Err(e)=>{self.edit_notice=Some(e);return None;}
+                }
+            }
+        }
         let mut pressed=Vec::new();
         ui.input_mut(|i|{
             i.events.retain(|event|{
@@ -1129,6 +1199,32 @@ mod tests{
         assert_eq!(actual,"1. 항목\n2. \n");assert_eq!(advance,1);
         assert_eq!(grapheme_step("가👩‍💻나",1,true),4);
         assert_eq!(grapheme_step("가👩‍💻나",4,false),1);
+    }
+    #[test]
+    fn document_select_all_and_multiline_paste_keep_scenario_wrappers(){
+        for scenario in [false,true]{
+            let ctx=egui::Context::default();let mut state=State::default();
+            let mut text=if scenario{"@@ 가나다 @@\n## 다음 ##".to_owned()}else{"가나다\n다음".to_owned()};
+            let mut t=0.0;
+            let mut frame=|s:&mut State,text:&mut String,events:Vec<Event>|{
+                t+=0.1;
+                let _=ctx.run(egui::RawInput{time:Some(t),events,focused:true,
+                    screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1000.0,800.0))),..Default::default()},|ctx|{
+                    s.filter_input(ctx);
+                    egui::CentralPanel::default().show(ctx,|ui|{
+                        let next=if scenario{s.draw_scenario(ui,text,PageSettings::default())}else{s.draw(ui,text,PageSettings::default())};
+                        if let Some(next)=next{*text=next;}
+                    });
+                });
+            };
+            frame(&mut state,&mut text,vec![]);
+            set_cursor(&ctx,state.fields[0].id,0,0);frame(&mut state,&mut text,vec![]);
+            frame(&mut state,&mut text,vec![Event::Key{key:Key::A,physical_key:Some(Key::A),pressed:true,repeat:false,modifiers:Modifiers::COMMAND}]);
+            assert_eq!(state.selection_text().as_deref(),Some("가나다\n다음"));
+            frame(&mut state,&mut text,vec![Event::Paste("첫째\n둘째".into())]);
+            frame(&mut state,&mut text,vec![]);
+            assert_eq!(text,if scenario{"@@ 첫째 @@\n@@ 둘째 @@"}else{"첫째\n\n둘째"});
+        }
     }
     #[test]
     fn both_modes_select_and_merge_across_paragraphs(){
