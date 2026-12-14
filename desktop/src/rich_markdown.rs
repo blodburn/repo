@@ -210,7 +210,7 @@ fn styled(runs:&[Run],sel:Range<usize>,mark:Mark)->Vec<Run>{
 }
 
 #[derive(Clone,Debug)]
-pub(crate) struct Cell{pub span:Range<usize>,pub align:egui::Align}
+pub(crate) struct Cell{pub span:Range<usize>,pub raw_span:Range<usize>,pub align:egui::Align,pub colspan:usize,pub covered:bool}
 #[derive(Clone,Debug)]
 pub(crate) struct TableRow{pub cells:Vec<Cell>,pub header:bool,pub skip:bool,pub group:usize}
 fn split_cells(line:&str)->Vec<Range<usize>>{
@@ -234,6 +234,34 @@ fn align(s:&str)->Option<egui::Align>{
     if inner.is_empty()||!inner.bytes().all(|b|b==b'-'){return None;}
     Some(if s.starts_with(':')&&s.ends_with(':'){egui::Align::Center}else if s.ends_with(':'){egui::Align::Max}else{egui::Align::Min})
 }
+// Store horizontal merges in an HTML comment within the first pipe cell.
+// Standard Markdown readers hide the annotation, preserving readable data.
+// The visual editor uses it as layout metadata; the remaining cells stay empty.
+fn merge_marker(s:&str)->Option<(usize,usize)>{
+    let rest=s.strip_prefix("<!--repo-colspan:")?;
+    let end=rest.find("-->")?;
+    let count=rest[..end].parse::<usize>().ok()?;
+    (count>=2).then_some((count,"<!--repo-colspan:".len()+end+3))
+}
+fn build_cells(text:&str,offset:usize,parts:Vec<Range<usize>>,alignments:&[egui::Align])->Vec<Cell>{
+    let mut cells:Vec<_>=parts.into_iter().zip(alignments).map(|(r,a)|{
+        let span=offset+r.start..offset+r.end;
+        Cell{raw_span:span.clone(),span,align:*a,colspan:1,covered:false}
+    }).collect();
+    let mut j=0;
+    while j<cells.len(){
+        let raw=&text[cells[j].raw_span.clone()];
+        if let Some((count,skip))=merge_marker(raw){
+            if count<=cells.len()-j&&cells[j+1..j+count].iter().all(|c|text[c.raw_span.clone()].trim().is_empty()){
+                cells[j].span.start+=skip;cells[j].colspan=count;
+                for c in &mut cells[j+1..j+count]{c.covered=true;}
+                j+=count;continue;
+            }
+        }
+        j+=1;
+    }
+    cells
+}
 pub(crate) fn table_rows(text:&str,blocks:&[Block])->Vec<Option<TableRow>>{
     let mut out=vec![None;blocks.len()];let mut i=0;
     let line=|n:usize|text[blocks[n].range.clone()].trim_end_matches(['\r','\n']);
@@ -246,7 +274,7 @@ pub(crate) fn table_rows(text:&str,blocks:&[Block])->Vec<Option<TableRow>>{
         let group=i;
         let row=|n:usize,parts:Vec<Range<usize>>,header:bool|{
             let offset=blocks[n].range.start;
-            TableRow{group,cells:parts.into_iter().zip(al.iter()).map(|(r,a)|Cell{span:offset+r.start..offset+r.end,align:*a}).collect(),header,skip:false}
+            TableRow{group,cells:build_cells(text,offset,parts,&al),header,skip:false}
         };
         out[i]=Some(row(i,head,true));out[i+1]=Some(TableRow{group,cells:Vec::new(),header:false,skip:true});i+=2;
         while i<blocks.len()&&allowed(i){
@@ -267,28 +295,40 @@ pub(crate) fn column_widths(width:f32,count:usize,custom:Option<&Vec<f32>>)->Vec
 }
 pub(crate) fn table_text(raw:&str)->String{visible(&parse(raw))}
 #[derive(Clone,Copy)]
-enum TableAction{RowAfter,DeleteRow,ColumnAfter,DeleteColumn,Align(egui::Align)}
+enum TableAction{RowAfter,DeleteRow,ColumnAfter,DeleteColumn,Align(egui::Align),MergeRight,Split}
 fn table_edit(text:&str,blocks:&[Block],tables:&[Option<TableRow>],block:usize,col:usize,action:TableAction)->Option<(Range<usize>,String)>{
     let row=tables.get(block)?.as_ref()?;
-    if row.skip||col>=row.cells.len(){return None;}
+    if row.skip||col>=row.cells.len()||row.cells[col].covered{return None;}
     let group=row.group;
     let end=(group..tables.len()).take_while(|i|tables[*i].as_ref().is_some_and(|r|r.group==group)).last()?;
+    let merged=(group..=end).any(|i|tables[i].as_ref().is_some_and(|r|r.cells.iter().any(|c|c.colspan>1)));
     let mut alignments=tables[group].as_ref()?.cells.iter().map(|c|c.align).collect::<Vec<_>>();
     let mut rows=(group..=end).filter(|i|*i!=group+1).map(|i|{
-        tables[i].as_ref().unwrap().cells.iter().map(|c|text[c.span.clone()].to_owned()).collect::<Vec<_>>()
+        tables[i].as_ref().unwrap().cells.iter().map(|c|text[c.raw_span.clone()].to_owned()).collect::<Vec<_>>()
     }).collect::<Vec<_>>();
     let row_index=if block==group{0}else{block-group-1};
     match action{
         TableAction::RowAfter=>rows.insert(row_index+1,vec![String::new();alignments.len()]),
         TableAction::DeleteRow if row_index>0=>{rows.remove(row_index);},
-        TableAction::ColumnAfter=>{
+        TableAction::ColumnAfter if !merged=>{
             alignments.insert(col+1,egui::Align::Min);
             for row in &mut rows{row.insert(col+1,String::new());}
         }
-        TableAction::DeleteColumn if alignments.len()>1=>{
+        TableAction::DeleteColumn if !merged&&alignments.len()>1=>{
             alignments.remove(col);for row in &mut rows{row.remove(col);}
         }
         TableAction::Align(a)=>alignments[col]=a,
+        TableAction::MergeRight=>{
+            let cell=&row.cells[col];let next=col+cell.colspan;
+            if next>=row.cells.len()||row.cells[next].covered{return None;}
+            let right=&row.cells[next];let left_text=&text[cell.span.clone()];let right_text=&text[right.span.clone()];
+            let join=if left_text.is_empty()||right_text.is_empty(){""}else{" "};
+            rows[row_index][col]=format!("<!--repo-colspan:{}-->{left_text}{join}{right_text}",cell.colspan+right.colspan);
+            rows[row_index][next].clear();
+        }
+        TableAction::Split if row.cells[col].colspan>1=>{
+            rows[row_index][col]=text[row.cells[col].span.clone()].to_owned();
+        }
         _=>return None,
     }
     let range=blocks[group].range.start..blocks[end].range.end;
@@ -629,8 +669,10 @@ impl State{
             }
             ui.menu_button("표",|ui|{
                 if ui.button("표 삽입 (3열 × 3행)").clicked(){add_table=true;ui.close_menu();}
-                if let Some((_,_,group,count,header))=table_target{
-                    for (label,action,enabled) in [("아래 행 추가",TableAction::RowAfter,true),("현재 행 삭제",TableAction::DeleteRow,!header),("오른쪽 열 추가",TableAction::ColumnAfter,true),("현재 열 삭제",TableAction::DeleteColumn,count>1),("왼쪽 정렬",TableAction::Align(egui::Align::Min),true),("가운데 정렬",TableAction::Align(egui::Align::Center),true),("오른쪽 정렬",TableAction::Align(egui::Align::Max),true)]{
+                if let Some((i,j,group,count,header))=table_target{
+                    let selected=&tables[i].as_ref().unwrap().cells[j];
+                    let merged=tables.iter().flatten().any(|r|r.group==group&&r.cells.iter().any(|c|c.colspan>1));
+                    for (label,action,enabled) in [("아래 행 추가",TableAction::RowAfter,true),("현재 행 삭제",TableAction::DeleteRow,!header),("오른쪽 열 추가",TableAction::ColumnAfter,!merged),("현재 열 삭제",TableAction::DeleteColumn,count>1&&!merged),("오른쪽 셀과 병합",TableAction::MergeRight,j+selected.colspan<count),("병합 셀 분할",TableAction::Split,selected.colspan>1),("왼쪽 정렬",TableAction::Align(egui::Align::Min),true),("가운데 정렬",TableAction::Align(egui::Align::Center),true),("오른쪽 정렬",TableAction::Align(egui::Align::Max),true)]{
                         if ui.add_enabled(enabled,egui::Button::new(label)).clicked(){table_op=Some(action);ui.close_menu();}
                     }
                     if ui.button("열 너비 균등 분배").clicked(){self.table_widths.remove(&group);ui.close_menu();}
@@ -1032,8 +1074,10 @@ impl State{
                 if row.skip{continue;}
                 let widths=column_widths(width,row.cells.len(),self.table_widths.get(&row.group));
                 let parts:Vec<_>=row.cells.iter().enumerate().map(|(j,c)|{
+                    if c.covered{return Vec::new();}
                     let runs=parse(&text[c.span.clone()]);
-                    self.split(ui,&runs,&self.font(false,0),row.header,widths[j]-10.0,capacity-14.0)
+                    let cw:f32=widths[j..j+c.colspan].iter().sum();
+                    self.split(ui,&runs,&self.font(false,0),row.header,cw-10.0,capacity-14.0)
                 }).collect();
                 let count=parts.iter().map(Vec::len).max().unwrap_or(1);
                 for part in 0..count{
@@ -1072,9 +1116,10 @@ impl State{
                             let widths=column_widths(width,row.cells.len(),self.table_widths.get(&row.group));
                             let mut x=rect.left();
                             for (j,c) in row.cells.iter().enumerate(){
-                                let cw=widths[j];
-                                let cell=egui::Rect::from_min_size(egui::pos2(x,rect.top()),egui::vec2(cw,rect.height()));
-                                x+=cw;
+                                let start=x;x+=widths[j];
+                                if c.covered{continue;}
+                                let cw:f32=widths[j..j+c.colspan].iter().sum();
+                                let cell=egui::Rect::from_min_size(egui::pos2(start,rect.top()),egui::vec2(cw,rect.height()));
                                 let fill=if row.header{ui.visuals().faint_bg_color}else{Color32::TRANSPARENT};
                                 ui.painter().rect_filled(cell,0.0,fill);
                                 ui.painter().rect_stroke(cell,0.0,egui::Stroke::new(0.7_f32,ui.visuals().widgets.noninteractive.bg_stroke.color),egui::StrokeKind::Inside);
@@ -1088,6 +1133,7 @@ impl State{
                                 let mut at=rect.left();
                                 for j in 0..widths.len()-1{
                                     at+=widths[j];
+                                    if row.cells[j+1].covered{continue;}
                                     let handle=egui::Rect::from_center_size(egui::pos2(at,rect.center().y),egui::vec2(8.0,rect.height()));
                                     let drag=ui.interact(handle,id.with(("resize",j)),egui::Sense::drag()).on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
                                     if drag.dragged(){
@@ -1324,6 +1370,21 @@ mod tests{
                 assert!(state.draw(ui,&text,PageSettings{top:35.0,bottom:35.0,left:35.0,right:35.0}).is_none());
             });
         });
+    }
+    #[test]
+    fn horizontal_merge_split_keeps_source_and_uses_real_span(){
+        let s="| 이름 | 값 | 상태 |\n| --- | --- | --- |\n| A\\|B | 100 | 완료 |\n";
+        let blocks=document::blocks(s);let tables=table_rows(s,&blocks);
+        let (range,value)=table_edit(s,&blocks,&tables,2,0,TableAction::MergeRight).unwrap();
+        let mut merged=s.to_owned();merged.replace_range(range,&value);
+        let blocks=document::blocks(&merged);let tables=table_rows(&merged,&blocks);
+        let row=tables[2].as_ref().unwrap();
+        assert_eq!(row.cells[0].colspan,2);assert!(row.cells[1].covered);
+        assert_eq!(table_text(&merged[row.cells[0].span.clone()]),"A|B 100");
+        assert!(table_edit(&merged,&blocks,&tables,2,0,TableAction::ColumnAfter).is_none());
+        let (range,value)=table_edit(&merged,&blocks,&tables,2,0,TableAction::Split).unwrap();
+        merged.replace_range(range,&value);
+        assert!(!merged.contains("repo-colspan"));assert!(merged.contains("A\\|B 100"));
     }
     #[test]
     fn table_structure_actions_preserve_alignment_and_escaped_content(){
