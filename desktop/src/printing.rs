@@ -1,6 +1,7 @@
 //! Printable A4 layout for both document modes. No printer is selected or
 //! contacted until the user opens the saved PDF in their chosen viewer.
-use crate::{document::{self,Kind},export_pdf::{self,PrintRow}};
+use crate::{document::{self,Kind},export_pdf::{self,PrintRow,PrintBox},rich_markdown::{self,TableWidths}};
+use eframe::egui;
 use repo_core::syntax::{parse_line,ElementKind};
 use std::{fs,io::Write,path::{Path,PathBuf}};
 
@@ -8,7 +9,7 @@ use std::{fs,io::Write,path::{Path,PathBuf}};
 pub struct Options { pub numbered:bool, pub color:bool }
 impl Default for Options { fn default()->Self {Self{numbered:true,color:true}} }
 
-pub struct Plan { pub pages:Vec<Vec<PrintRow>>, pub numbered:bool, pub settings:document::PageSettings }
+pub struct Plan { pub pages:Vec<Vec<PrintRow>>, pub boxes:Vec<Vec<PrintBox>>, pub numbered:bool, pub settings:document::PageSettings }
 
 impl Plan {
     /// One-based inclusive range. Selected PDF pages are numbered anew.
@@ -16,7 +17,7 @@ impl Plan {
         if first==0 || first>last || last>self.pages.len(){
             return Err(format!("인쇄 범위는 1~{} 페이지입니다.",self.pages.len()));
         }
-        Ok(Self{pages:self.pages[first-1..last].to_vec(),numbered:self.numbered,settings:self.settings})
+        Ok(Self{pages:self.pages[first-1..last].to_vec(),boxes:self.boxes[first-1..last].to_vec(),numbered:self.numbered,settings:self.settings})
     }
 }
 
@@ -47,10 +48,11 @@ fn clean_inline(mut s:&str)->String {
     out
 }
 
-struct Builder { pages:Vec<Vec<PrintRow>>, y:f32, options:Options, settings:document::PageSettings }
+struct Builder { pages:Vec<Vec<PrintRow>>, boxes:Vec<Vec<PrintBox>>, y:f32, options:Options, settings:document::PageSettings }
 impl Builder {
-    fn new(options:Options,settings:document::PageSettings)->Self {Self{pages:vec![Vec::new()],y:settings.y(),options,settings}}
+    fn new(options:Options,settings:document::PageSettings)->Self {Self{pages:vec![Vec::new()],boxes:vec![Vec::new()],y:settings.y(),options,settings}}
     fn space(&mut self,h:f32) {self.y+=h;}
+    fn new_page(&mut self){self.pages.push(Vec::new());self.boxes.push(Vec::new());self.y=self.settings.y();}
     fn row(&mut self,text:&str,size:f32,indent:f32,color:[f32;3],code:bool) {
         use unicode_segmentation::UnicodeSegmentation;
         let x=self.settings.x()+indent;
@@ -72,7 +74,7 @@ impl Builder {
         let h=size+6.0;
         for chunk in chunks {
             if self.y+h>document::PAGE_HEIGHT-self.settings.bottom_pt() {
-                self.pages.push(Vec::new());self.y=self.settings.y();
+                self.new_page();
             }
             self.y+=size;
             self.pages.last_mut().unwrap().push(PrintRow{text:chunk,size,x,y:self.y,
@@ -80,23 +82,70 @@ impl Builder {
             self.y+=h-size;
         }
     }
-    fn finish(self)->Plan {Plan{pages:self.pages,numbered:self.options.numbered,settings:self.settings}}
+    fn table(&mut self,text:&str,row:&rich_markdown::TableRow,custom:&TableWidths){
+        use unicode_segmentation::UnicodeSegmentation;
+        let width=self.settings.width();
+        let widths=rich_markdown::column_widths(width,row.cells.len(),custom.get(&row.group));
+        let size=10.0_f32;let line_height=15.0_f32;let pad=4.0_f32;
+        let columns:Vec<Vec<String>>=row.cells.iter().zip(&widths).map(|(cell,w)|{
+            let text=rich_markdown::table_text(&text[cell.span.clone()]);
+            let limit=((w-2.0*pad)/size).floor().max(1.0) as usize;
+            let mut chunks=vec![String::new()];let mut used=0;
+            for g in text.graphemes(true){
+                let n=g.chars().count();
+                if used>0&&used+n>limit{chunks.push(String::new());used=0;}
+                chunks.last_mut().unwrap().push_str(g);used+=n;
+            }
+            chunks
+        }).collect();
+        let count=columns.iter().map(Vec::len).max().unwrap_or(1);
+        let mut start=0;
+        while start<count{
+            let available=document::PAGE_HEIGHT-self.settings.bottom_pt()-self.y;
+            let fit=((available-pad*2.0)/line_height).floor().max(0.0) as usize;
+            if fit==0{self.new_page();continue;}
+            let end=(start+fit).min(count);
+            let height=pad*2.0+(end-start) as f32*line_height;
+            let mut x=self.settings.x();
+            for (j,lines) in columns.iter().enumerate(){
+                let w=widths[j];
+                self.boxes.last_mut().unwrap().push(PrintBox{x,y:self.y,width:w,height,header:row.header});
+                for k in start..end.min(lines.len()){
+                    let line=&lines[k];
+                    let advance=line.chars().count() as f32*size;
+                    let spare=(w-2.0*pad-advance).max(0.0);
+                    let offset=match row.cells[j].align{egui::Align::Min=>0.0,egui::Align::Center=>spare/2.0,egui::Align::Max=>spare};
+                    self.pages.last_mut().unwrap().push(PrintRow{text:line.clone(),size,x:x+pad+offset,y:self.y+pad+size+(k-start) as f32*line_height,color:[0.08,0.09,0.12],code:false});
+                }
+                x+=w;
+            }
+            self.y+=height;start=end;
+            if start<count{self.new_page();}
+        }
+    }
+    fn finish(self)->Plan {Plan{pages:self.pages,boxes:self.boxes,numbered:self.options.numbered,settings:self.settings}}
 }
 
 pub fn plan(text:&str,markdown:bool,title:&str,options:Options)->Plan {
     plan_with(text,markdown,title,options,document::PageSettings::default())
 }
 pub fn plan_with(text:&str,markdown:bool,title:&str,options:Options,settings:document::PageSettings)->Plan {
+    plan_with_tables(text,markdown,title,options,settings,&TableWidths::new())
+}
+pub fn plan_with_tables(text:&str,markdown:bool,title:&str,options:Options,settings:document::PageSettings,widths:&TableWidths)->Plan {
     let mut b=Builder::new(options,settings);
+    let blocks=document::blocks(text);
+    let tables=rich_markdown::table_rows(text,&blocks);
     let black=[0.08,0.09,0.12];
     let blue=[0.13,0.28,0.56];
     let muted=[0.30,0.33,0.38];
     if !markdown && !title.is_empty() {b.row(title,19.0,0.0,black,false);b.space(8.0);}
     if markdown {
-        for block in document::blocks(text) {
-            let raw=text[block.range].trim_end_matches(['\r','\n']);
+        for (i,block) in blocks.iter().enumerate() {
+            if let Some(row)=&tables[i]{if !row.skip{b.table(text,row,widths);}continue;}
+            let raw=text[block.range.clone()].trim_end_matches(['\r','\n']);
             let raw=raw.strip_prefix('\u{feff}').unwrap_or(raw);
-            match block.kind {
+            match block.kind.clone() {
                 Kind::Blank=>b.space(8.0),
                 Kind::Heading(n)=>{b.space(5.0);b.row(&clean_inline(raw.trim_start().trim_start_matches('#').trim()),(21.0-n as f32*1.7).max(12.0),0.0,black,false);b.space(4.0);}
                 Kind::Fence(lang)=>{
@@ -123,7 +172,9 @@ pub fn plan_with(text:&str,markdown:bool,title:&str,options:Options,settings:doc
             }
         }
     }else {
-        for raw in text.lines() {
+        for (i,block) in blocks.iter().enumerate() {
+            if let Some(row)=&tables[i]{if !row.skip{b.table(text,row,widths);}continue;}
+            let raw=text[block.range.clone()].trim_end_matches(['\r','\n']);
             let p=parse_line(raw);
             match p.kind {
                 ElementKind::Note=>{},
@@ -140,7 +191,7 @@ pub fn plan_with(text:&str,markdown:bool,title:&str,options:Options,settings:doc
 
 pub fn save_pdf(plan:&Plan,path:&Path)->Result<(),String> {
     if !path.extension().and_then(|s|s.to_str()).is_some_and(|s|s.eq_ignore_ascii_case("pdf")) {return Err("PDF 확장자를 사용하세요.".into());}
-    let bytes=export_pdf::generate_print_pdf_with(&plan.pages,plan.numbered,plan.settings.right_pt(),plan.settings.bottom_pt()/2.0);
+    let bytes=export_pdf::generate_print_pdf_layout(&plan.pages,&plan.boxes,plan.numbered,plan.settings.right_pt(),plan.settings.bottom_pt()/2.0);
     let mut file=fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(|e|format!("새 PDF 파일 생성 실패: {e}"))?;
     if let Err(e)=file.write_all(&bytes).and_then(|_|file.sync_all()) {
         drop(file);let _=fs::remove_file(path);return Err(e.to_string());
@@ -197,6 +248,21 @@ pub fn submit_print(path:&Path)->Result<String,String>{
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn table_geometry_matches_custom_widths_and_survives_page_range(){
+        let text="| 항목 | 수량 |\n| --- | ---: |\n| A\\|B | 100 |\n";
+        let mut widths=TableWidths::new();widths.insert(0,vec![2.0,1.0]);
+        for markdown in [true,false]{
+            let plan=plan_with_tables(text,markdown,"",Options::default(),document::PageSettings::default(),&widths);
+            assert_eq!(plan.boxes[0].len(),4);
+            assert!(plan.boxes[0][0].header);
+            assert!((plan.boxes[0][0].width-2.0*plan.boxes[0][1].width).abs()<0.1);
+            assert!(plan.pages[0].iter().any(|r|r.text=="A|B"));
+            let selected=plan.range(1,1).unwrap();
+            let pdf=export_pdf::generate_print_pdf_layout(&selected.pages,&selected.boxes,true,selected.settings.right_pt(),10.0);
+            assert!(String::from_utf8_lossy(&pdf).contains("re S Q"));
+        }
+    }
     #[test]
     fn markdown_code_and_notes_are_mode_specific() {
         let text="# 제목\n**본문**\n\x60\x60\x60rust\n// keep_me\n# not heading\n\x60\x60\x60\n";

@@ -135,7 +135,13 @@ pub struct PrintRow {
 pub fn generate_print_pdf(pages: &[Vec<PrintRow>], numbered: bool) -> Vec<u8> {
     generate_print_pdf_with(pages,numbered,48.0,27.0)
 }
+#[derive(Clone,Debug)]
+pub struct PrintBox { pub x:f32,pub y:f32,pub width:f32,pub height:f32,pub header:bool }
+
 pub fn generate_print_pdf_with(pages: &[Vec<PrintRow>], numbered: bool,right_margin:f32,footer_y:f32) -> Vec<u8> {
+    generate_print_pdf_layout(pages,&[],numbered,right_margin,footer_y)
+}
+pub fn generate_print_pdf_layout(pages: &[Vec<PrintRow>], boxes:&[Vec<PrintBox>],numbered: bool,right_margin:f32,footer_y:f32) -> Vec<u8> {
     let empty = vec![Vec::new()];
     let pages = if pages.is_empty() { &empty[..] } else { pages };
     let mut chars = pages.iter().flatten().flat_map(|row| row.text.chars()).collect::<BTreeSet<_>>();
@@ -153,6 +159,15 @@ pub fn generate_print_pdf_with(pages: &[Vec<PrintRow>], numbered: bool,right_mar
         let content_id=8+i*2;
         objects.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595.28 841.89] /Resources << /Font << /F1 3 0 R >> >> /Contents {content_id} 0 R >>").into_bytes());
         let mut body=String::new();
+        if let Some(cells)=boxes.get(i){
+            for cell in cells {
+                let y=841.89-cell.y-cell.height;
+                if cell.header{
+                    writeln!(body,"q 0.91 0.93 0.95 rg {:.2} {:.2} {:.2} {:.2} re f Q",cell.x,y,cell.width,cell.height).unwrap();
+                }
+                writeln!(body,"q 0.60 G 0.65 w {:.2} {:.2} {:.2} {:.2} re S Q",cell.x,y,cell.width,cell.height).unwrap();
+            }
+        }
         for row in rows {
             let y=841.89-row.y;
             if row.code {

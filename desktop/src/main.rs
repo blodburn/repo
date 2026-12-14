@@ -618,8 +618,8 @@ impl Desktop {
     }
 
     fn print_plan(&self) -> Option<printing::Plan> {
-        if let Some(d)=&self.markdown {Some(printing::plan_with(&d.text,true,"",self.print_options,self.page_settings))}
-        else {self.project.as_ref().map(|p|printing::plan_with(&p.buffer.text,false,&p.title,self.print_options,self.page_settings))}
+        if let Some(d)=&self.markdown {Some(printing::plan_with_tables(&d.text,true,"",self.print_options,self.page_settings,d.rich.table_widths()))}
+        else {self.project.as_ref().map(|p|printing::plan_with_tables(&p.buffer.text,false,&p.title,self.print_options,self.page_settings,self.scenario_rich.table_widths()))}
     }
 
     fn draw_print(&mut self,ctx:&egui::Context) {
@@ -658,6 +658,13 @@ impl Desktop {
                 let (rect,_)=ui.allocate_exact_size(egui::vec2(document::PAGE_WIDTH*scale,document::PAGE_HEIGHT*scale),egui::Sense::hover());
                 let painter=ui.painter_at(rect);
                 painter.rect_filled(rect,0.0,Color32::WHITE);
+                if let Some(cells)=plan.boxes.get(self.print_page){
+                    for cell in cells{
+                        let cell_rect=egui::Rect::from_min_size(egui::pos2(rect.left()+cell.x*scale,rect.top()+cell.y*scale),egui::vec2(cell.width*scale,cell.height*scale));
+                        if cell.header{painter.rect_filled(cell_rect,0.0,Color32::from_rgb(232,237,242));}
+                        painter.rect_stroke(cell_rect,0.0,egui::Stroke::new(0.65,Color32::GRAY),egui::StrokeKind::Inside);
+                    }
+                }
                 for row in &plan.pages[self.print_page] {
                     let x=rect.left()+row.x*scale;
                     let y=rect.top()+(row.y-row.size)*scale;

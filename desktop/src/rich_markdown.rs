@@ -801,6 +801,18 @@ impl State{
             self.clear_selection();
         }
         let index=self.fields.iter().position(|f|ui.memory(|m|m.has_focus(f.id)))?;
+        if ui.input_mut(|i|i.consume_key(Modifiers::COMMAND,Key::A)){
+            if let (Some(first),Some(last))=(self.fields.first(),self.fields.last()){
+                self.selection_anchor=Some(Focus{slot:first.slot,offset:first.part.start});
+                self.selection_head=Some(Focus{slot:last.slot,offset:last.part.end});
+                self.focus=self.selection_head;
+                if let Some(target)=self.focus{
+                    let at=target.offset.saturating_sub(last.part.start);
+                    set_cursor(ui.ctx(),last.id,at,at);
+                }
+                ui.ctx().request_repaint();return None;
+            }
+        }
         if let Some((i,a,j,b))=self.selection_bounds().filter(|(i,a,j,b)|i!=j||a!=b){
             let mut replacement=None;
             let mut copied=false;
