@@ -498,7 +498,7 @@ impl State{
         if self.scenario{scenario_body(text,b)}else{body(text,b)}
     }
     fn font(&self,code:bool,heading:usize)->FontId{
-        let size=self.size.unwrap_or(16.0)+if heading>0{(7.0-heading as f32).max(1.0)*1.7}else{0.0};
+        let size=self.size.unwrap_or(if self.scenario{12.0}else{16.0})+if heading>0&&!self.scenario{(7.0-heading as f32).max(1.0)*1.7}else{0.0};
         let family=if code||self.font==1{FontFamily::Monospace}else if let Some(face)=&self.face{FontFamily::Name(face.clone().into())}else{FontFamily::Proportional};
         FontId::new(size,family)
     }
@@ -565,8 +565,8 @@ impl State{
                 let role=prefix.as_deref().unwrap_or("").trim_start();
                 for section in &mut job.sections{
                     if role.starts_with("@@"){section.format.color=crate::theme::INK;}
-                    else if role.starts_with("##"){section.format.italics=true;}
-                    else if role.starts_with("₩₩")||role.starts_with("\\\\"){section.format.color=crate::theme::ACCENT;}
+                    else if role.starts_with("##"){section.format.color=crate::theme::INK;}
+                    else if role.starts_with("₩₩")||role.starts_with("\\\\"){section.format.color=crate::theme::INK;}
                     else if role.starts_with("//"){section.format.color=ui.visuals().weak_text_color();section.format.italics=true;}
                 }
             }
@@ -646,20 +646,22 @@ impl State{
         let blocks=document::blocks(text);let tables=table_rows(text,&blocks);
         let table_target=self.table_target.and_then(|(i,j)|tables.get(i)?.as_ref().filter(|r|!r.skip&&j<r.cells.len()).map(|r|(i,j,r.group,r.cells.len(),r.header)));
         let available=ui.fonts(|f|f.families());
-        if self.font==0&&self.face.is_none()&&available.contains(&FontFamily::Name("repo-writing".into())){self.face=Some("repo-writing".into());}
+        let default_face=if self.scenario{"repo-screenplay"}else{"repo-writing"};
+        if self.font==0&&self.face.is_none()&&available.contains(&FontFamily::Name(default_face.into())){self.face=Some(default_face.into());}
         let faces=available.into_iter().filter_map(|f|match f{FontFamily::Name(n) if n.starts_with("repo-face:")=>Some(n.to_string()),_=>None}).collect::<Vec<_>>();
-        if self.face.as_ref().is_some_and(|n|n!="repo-writing"&&!faces.contains(n)){self.face=None;}
+        if self.face.as_ref().is_some_and(|n|n!="repo-writing"&&n!="repo-screenplay"&&!faces.contains(n)){self.face=None;}
         ui.horizontal_wrapped(|ui|{
-            let selected=if self.font==1{"고정폭"}else if self.face.as_deref()==Some("repo-writing"){"집필 명조"}else{self.face.as_deref().and_then(|n|n.strip_prefix("repo-face:")).unwrap_or("기본 고딕")};
+            let selected=if self.font==1{"고정폭"}else if self.face.as_deref()==Some("repo-screenplay"){"타자기 · Courier"}else if self.face.as_deref()==Some("repo-writing"){"집필 명조"}else{self.face.as_deref().and_then(|n|n.strip_prefix("repo-face:")).unwrap_or("기본 고딕")};
             egui::ComboBox::from_id_salt("md-font").selected_text(selected).show_ui(ui,|ui|{
-                if ui.selectable_label(self.face.as_deref()==Some("repo-writing"),"집필 명조 (설치 글꼴)").clicked(){self.font=0;self.face=None;}
+                if ui.selectable_label(self.face.as_deref()==Some("repo-screenplay"),"타자기 · Courier").clicked(){self.font=0;self.face=Some("repo-screenplay".into());}
+                if ui.selectable_label(self.face.as_deref()==Some("repo-writing"),"집필 명조 (설치 글꼴)").clicked(){self.font=0;self.face=Some("repo-writing".into());}
                 if ui.selectable_label(self.font==2&&self.face.is_none(),"기본 고딕").clicked(){self.font=2;self.face=None;}
                 if ui.selectable_label(self.font==1,"고정폭").clicked(){self.font=1;self.face=None;}
                 for face in faces{
                     if ui.selectable_label(self.face.as_deref()==Some(face.as_str()),face.strip_prefix("repo-face:").unwrap_or(&face)).clicked(){self.font=0;self.face=Some(face);}
                 }
             });
-            let mut size=self.size.unwrap_or(16.0);
+            let mut size=self.size.unwrap_or(if self.scenario{12.0}else{16.0});
             if ui.add(egui::DragValue::new(&mut size).range(9.0..=28.0).suffix(" pt")).changed(){self.size=Some(size);}
             ui.separator();
             if ui.button(if self.overwrite{"OVR · 덮어쓰기"}else{"INS · 삽입"}).on_hover_text("Insert: 삽입 / 덮어쓰기 전환").clicked(){self.overwrite=!self.overwrite;}
@@ -1246,6 +1248,12 @@ fn body(text:&str,b:&Block)->(Range<usize>,String,usize,bool){
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn screenplay_uses_uniform_twelve_point_type(){
+        let mut state=State::default();state.scenario=true;
+        assert_eq!(state.font(false,0).size,12.0);
+        assert_eq!(state.font(false,2).size,12.0);
+    }
     #[test]
     fn scenario_adapter_preserves_wrappers_and_object_identity(){
         let s="@@ [[장소:서울역]]으로 가자 @@\r\n";

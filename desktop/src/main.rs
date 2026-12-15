@@ -1219,7 +1219,18 @@ impl eframe::App for Desktop {
 fn install_korean_font(ctx: &egui::Context) {
     // Use installed system fonts. Never package or redistribute font files.
     let win=std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(||PathBuf::from("C:/Windows")).join("Fonts");
+    let home=std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     let choices=[
+        ("Courier Prime Bold",home.join("Library/Fonts/Courier Prime Bold.ttf")),
+        ("Courier New Bold",win.join("courbd.ttf")),
+        ("Courier New Bold",PathBuf::from("/System/Library/Fonts/Supplemental/Courier New Bold.ttf")),
+        ("Liberation Mono Bold",PathBuf::from("/usr/share/fonts/truetype/liberation2/LiberationMono-Bold.ttf")),
+        ("Liberation Mono Bold",PathBuf::from("/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf")),
+        ("Courier New",win.join("cour.ttf")),
+        ("Courier New",PathBuf::from("/System/Library/Fonts/Supplemental/Courier New.ttf")),
+        ("D2Coding",win.join("D2Coding.ttc")),
+        ("D2Coding",home.join("Library/Fonts/D2Coding.ttc")),
+        ("Nanum Gothic Coding",PathBuf::from("/usr/share/fonts/truetype/nanum/NanumGothicCoding.ttf")),
         ("맑은 고딕",win.join("malgun.ttf")),
         ("바탕",win.join("batang.ttc")),
         ("Arial",win.join("arial.ttf")),
@@ -1249,6 +1260,17 @@ fn install_korean_font(ctx: &egui::Context) {
     }
     writing.extend(fallback.iter().filter(|id|!writing.contains(id)).cloned().collect::<Vec<_>>());
     fonts.families.insert(egui::FontFamily::Name("repo-writing".into()),writing);
+    // Typewriter face for English; installed coding and Korean fallback for Hangul.
+    let mut screenplay=Vec::new();
+    for preferred in ["Courier Prime Bold","Courier New Bold","Liberation Mono Bold","Courier New","D2Coding","Nanum Gothic Coding","바탕","AppleMyungjo","Noto Serif CJK"]{
+        if let Some((_,id))=loaded.iter().find(|(name,_)|*name==preferred){
+            if !screenplay.contains(id){screenplay.push(id.clone());}
+        }
+    }
+    for id in fonts.families.get(&egui::FontFamily::Monospace).into_iter().flatten().chain(fallback.iter()){
+        if !screenplay.contains(id){screenplay.push(id.clone());}
+    }
+    fonts.families.insert(egui::FontFamily::Name("repo-screenplay".into()),screenplay);
     for (_,id) in loaded{
         let mut family=vec![id.clone()];
         family.extend(fallback.iter().filter(|f|*f!=&id).cloned());

@@ -129,3 +129,5 @@ Both visual modes support pipe tables, editable cells, a Table menu for insertin
 ## Writing room appearance
 
 The default native window opens in a quiet writing mode with a warm gray-brown workspace, softly aged A4 paper, brown-black ink and subdued controls. Scenario object/detail panels can be restored with the information-panel button or F6. File, edit and view commands remain available in compact menus. The visual editor defaults to an installed serif family when available, with Korean fallback; existing font and margin controls remain. Paper styling and grain are display-only; PDF retains white paper and existing geometry. No font files are packaged.
+
+Screenplay typography defaults to uniform 12 pt typewriter-style text using installed Courier Prime Bold, Courier New Bold, Liberation Mono Bold or Courier New, with Korean coding/serif fallback where available. The font menu allows switching to this stack in Markdown too. Exact scanned typeface is not identified, and PDF continues to use the existing CID text engine rather than the screen font.
