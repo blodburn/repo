@@ -521,7 +521,7 @@ impl State{
     }
     pub fn invalidate(&mut self){self.active=None;self.fields.clear();self.next_fields.clear();self.focus=None;self.goal_x=None;self.source_jump=None;self.scroll_target=None;self.selection_anchor=None;self.selection_head=None;self.table_target=None;self.table_widths.clear();self.mouse_anchor=None;self.mouse_crossed=false;self.ime=Default::default();self.session=self.session.wrapping_add(1);}
     pub fn filter_input(&mut self,ctx:&egui::Context)->bool{
-        let owns=ctx.memory(|m|self.fields.iter().any(|f|m.has_focus(f.id)));
+        let owns=ctx.memory(|m|self.fields.iter().any(|f|m.has_focus(f.id))||(m.focused().is_none()&&self.selection_head.is_some()));
         ctx.input_mut(|i|self.ime.filter(&mut i.events,owns))
     }
     pub fn restore_history_focus(&mut self,ctx:&egui::Context){
@@ -898,7 +898,21 @@ impl State{
             }
         }
         if released{self.mouse_anchor=None;self.mouse_crossed=false;}
-        let index=self.fields.iter().position(|f|ui.memory(|m|m.has_focus(f.id)))?;
+        // The selection belongs to the document, not to a particular
+        // TextEdit. egui can drop native focus when the active field crosses
+        // a clipped page boundary. Keep the logical selection until an
+        // explicit pointer interaction or external widget receives focus.
+        let focused=ui.memory(|m|m.focused());
+        let native_index=self.fields.iter().position(|f|Some(f.id)==focused);
+        let logical_index=self.selection_head.and_then(|head|self.fields.iter().position(|f|f.slot==head.slot));
+        let index=native_index.or_else(||if focused.is_none(){logical_index}else{None})?;
+        if native_index.is_none(){
+            if let Some(head)=self.selection_head{
+                let f=&self.fields[index];
+                let at=head.offset.saturating_sub(f.part.start).min(f.part.end-f.part.start);
+                set_cursor(ui.ctx(),f.id,at,at);
+            }
+        }
         if ui.input_mut(|i|i.consume_key(Modifiers::COMMAND,Key::A)){
             if let (Some(first),Some(last))=(self.fields.first(),self.fields.last()){
                 self.selection_anchor=Some(Focus{slot:first.slot,offset:first.part.start});
@@ -1171,6 +1185,17 @@ impl State{
             }
         });
         self.fields=std::mem::take(&mut self.next_fields);
+        // Retain the document selection's active endpoint after widgets have
+        // processed the frame, including an endpoint below the viewport.
+        if let Some(head)=self.selection_head{
+            if let Some(f)=self.fields.iter().find(|f|f.slot==head.slot){
+                let native=ui.memory(|m|m.focused());
+                if native.is_none()||self.fields.iter().any(|g|Some(g.id)==native){
+                    let at=head.offset.saturating_sub(f.part.start).min(f.part.end-f.part.start);
+                    set_cursor(ui.ctx(),f.id,at,at);
+                }
+            }
+        }
         if self.scenario && change.is_none(){self.apply_source_jump(ui.ctx(),text);}
         if let Some((range,value))=change{
             let delta=value.len() as isize-(range.end-range.start) as isize;
@@ -1298,7 +1323,7 @@ mod tests{
             assert_eq!(state.selection_text().as_deref(),Some("나\n다"));
             frame(&mut state,&mut text,vec![Event::Text("X".into())]);
             frame(&mut state,&mut text,vec![]);
-            assert_eq!(text,expected);
+            assert_eq!(text,expected,"selection replacement: notice={:?}, focus={:?}",state.edit_notice,ctx.memory(|m|m.focused()));
             state.invalidate();text=original.to_owned();frame(&mut state,&mut text,vec![]);
             set_cursor(&ctx,state.fields[1].id,0,0);frame(&mut state,&mut text,vec![]);
             frame(&mut state,&mut text,vec![key(Key::Backspace,Modifiers::NONE)]);
