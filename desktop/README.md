@@ -125,3 +125,7 @@ Scenario and Markdown now use the same visual page editor by default. The scenar
 ## Table editing and print geometry
 
 Both visual modes support pipe tables, editable cells, a Table menu for inserting tables and rows/columns, column alignment, and dragging header dividers. Column widths are session-only and shared with print preview and PDF. Table operations preserve cell markup but normalize the table delimiters. Horizontal cell merge and split use a hidden `<!--repo-colspan:N-->` annotation and preserve all cell text. Other Markdown readers display the underlying unmerged grid; vertical merges are not implemented. Column insertion/deletion is disabled while any row is merged to protect the structure. Ctrl/Cmd+A selects the document's visible fields. Complex structured replacement remains guarded. Printed table boxes and text use the same column widths, but PDF line wrapping uses conservative font metrics rather than exact on-screen metrics.
+
+## Writing room appearance
+
+The default native window opens in a quiet writing mode with a warm gray-brown workspace, softly aged A4 paper, brown-black ink and subdued controls. Scenario object/detail panels can be restored with the information-panel button or F6. File, edit and view commands remain available in compact menus. The visual editor defaults to an installed serif family when available, with Korean fallback; existing font and margin controls remain. Paper styling and grain are display-only; PDF retains white paper and existing geometry. No font files are packaged.

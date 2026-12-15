@@ -14,6 +14,7 @@ mod export_pdf;
 #[path = "../../rust/src/zip_writer.rs"]
 mod zip_writer;
 mod document;
+mod theme;
 mod rich_markdown;
 mod printing;
 #[cfg(feature = "gui-smoke")]
@@ -357,6 +358,7 @@ struct Desktop {
     drop_notice: Option<String>,
     page_settings: document::PageSettings,
     scenario_rich: rich_markdown::State,
+    focus_mode: bool,
 }
 
 impl Desktop {
@@ -743,15 +745,20 @@ impl Desktop {
         let mut open = false;
         egui::TopBottomPanel::top("md-toolbar").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.heading("repo · Markdown");
-                if ui.button("시나리오로 돌아가기").clicked() { back = true; }
-                if ui.button("MD 열기").clicked() { open = true; }
-                if ui.button("MD 이어 붙이기").clicked() { append = true; }
+                ui.label(RichText::new("repo").size(20.0).strong().color(theme::INK));
+                ui.separator();
+                ui.menu_button("파일",|ui|{
+                    if ui.button("시나리오로 돌아가기").clicked(){back=true;ui.close_menu();}
+                    if ui.button("MD 열기").clicked(){open=true;ui.close_menu();}
+                    if ui.button("MD 이어 붙이기").clicked(){append=true;ui.close_menu();}
+                });
                 if ui.button("저장 (Ctrl/Cmd+S)").clicked() { save = true; }
                 if ui.button("인쇄 / PDF").clicked() { self.begin_print(); }
                 if let Some(d) = &mut self.markdown {
-                    if ui.button("실행 취소 (Ctrl/Cmd+Z)").clicked() { d.undo_with_focus(false,ctx); }
-                    if ui.button("다시 실행 (Ctrl/Cmd+U)").clicked() { d.undo_with_focus(true,ctx); }
+                    ui.menu_button("편집",|ui|{
+                        if ui.button("실행 취소 (Ctrl/Cmd+Z)").clicked(){d.undo_with_focus(false,ctx);ui.close_menu();}
+                        if ui.button("다시 실행 (Ctrl/Cmd+U)").clicked(){d.undo_with_focus(true,ctx);ui.close_menu();}
+                    });
                 }
             });
         });
@@ -779,7 +786,7 @@ impl Desktop {
             }
             ui.label(&self.status);
         });
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().frame(theme::desk_frame(ctx)).show(ctx, |ui| {
             if let Some(d) = &mut self.markdown { d.draw(ui,&mut self.page_settings); }
         });
         self.draw_print(ctx);
@@ -835,11 +842,12 @@ impl Desktop {
             if shortcut(Key::G) { self.navigate_object(); }
             if shortcut(Key::T) { self.title_dialog = self.project.as_ref().map(|p| p.title.clone()); }
             let shifted = Modifiers::COMMAND | Modifiers::SHIFT;
-            if ctx.input_mut(|i| i.consume_key(shifted, Key::P)) { self.preview = !self.preview; }
+            if ctx.input_mut(|i| i.consume_key(shifted, Key::P)) { self.focus_mode=false;self.preview = !self.preview; }
             else if shortcut(Key::P) {self.begin_print();}
             if ctx.input_mut(|i| i.consume_key(shifted, Key::H)) { self.show_history(); }
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1)) { self.help = !self.help; }
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F6)) {
+                self.focus_mode=false;
                 self.pane = (self.pane + 1) % 3;
                 if self.pane==1&&!self.continuous{self.pending_selection=Some(self.selection);}
                 else{ctx.memory_mut(|m| m.request_focus([index_id, editor_id, detail_id][self.pane]));}
@@ -853,34 +861,44 @@ impl Desktop {
 
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.heading("repo");
-                if ui.button("새 작품").clicked() { self.open(true); }
-                if ui.button("작품 열기").clicked() { self.open(false); }
-                if ui.button("MD 열기").clicked() { self.pick_markdown(); }
-                if ui.button(if self.continuous { "시각 편집" } else { "원본 소스" }).clicked() {
-                    self.continuous = !self.continuous;
-                    self.scenario_rich.invalidate();
-                    self.pending_selection = Some(self.selection);
-                }
-                ui.add_enabled_ui(self.project.is_some(), |ui| {
-                    if ui.button("저장").clicked() { self.save(); }
-                    if ui.button("인쇄 / PDF").clicked() { self.begin_print(); }
-                    if ui.button("실행 취소").clicked() { self.undo(false); }
-                    if ui.button("다시 실행").clicked() { self.undo(true); }
-                    if ui.button("미리보기").clicked() { self.preview = !self.preview; }
-                    if ui.button("이력").clicked() { self.show_history(); }
-                    if ui.button("오브젝트 등록").clicked() { self.register_selection(); }
-                    if ui.button("다음 등장").clicked() { self.navigate_object(); }
-                    ui.menu_button("내보내기", |ui| {
-                        for format in ["docx", "hwpx", "pdf", "txt"] {
-                            if ui.button(format.to_uppercase()).clicked() {
-                                self.export(format);
-                                ui.close_menu();
-                            }
+                ui.label(RichText::new("repo").size(20.0).strong().color(theme::INK));
+                ui.separator();
+                ui.menu_button("파일",|ui|{
+                    if ui.button("새 작품").clicked(){self.open(true);ui.close_menu();}
+                    if ui.button("작품 열기").clicked(){self.open(false);ui.close_menu();}
+                    if ui.button("MD 열기").clicked(){self.pick_markdown();ui.close_menu();}
+                    ui.separator();
+                    ui.add_enabled_ui(self.project.is_some(),|ui|{
+                        if ui.button("인쇄 / PDF").clicked(){self.begin_print();ui.close_menu();}
+                        for format in ["docx","hwpx","pdf","txt"]{
+                            if ui.button(format!("{} 내보내기",format.to_uppercase())).clicked(){self.export(format);ui.close_menu();}
                         }
                     });
                 });
-                if ui.button("F1 도움말").clicked() { self.help = !self.help; }
+                ui.add_enabled_ui(self.project.is_some(), |ui| {
+                    if ui.button("저장").clicked(){self.save();}
+                    ui.menu_button("편집",|ui|{
+                        if ui.button("실행 취소").clicked(){self.undo(false);ui.close_menu();}
+                        if ui.button("다시 실행").clicked(){self.undo(true);ui.close_menu();}
+                        if ui.button("제목 수정").clicked(){self.title_dialog=self.project.as_ref().map(|p|p.title.clone());ui.close_menu();}
+                        if ui.button("편집 이력").clicked(){self.show_history();ui.close_menu();}
+                    });
+                    ui.menu_button("오브젝트",|ui|{
+                        if ui.button("등록").clicked(){self.register_selection();ui.close_menu();}
+                        if ui.button("다음 등장").clicked(){self.navigate_object();ui.close_menu();}
+                        if ui.button("정보 패널 열기").clicked(){self.focus_mode=false;ui.close_menu();}
+                    });
+                });
+                ui.menu_button("보기",|ui|{
+                    if ui.button(if self.continuous{"시각 편집"}else{"원본 소스"}).clicked(){
+                        self.continuous=!self.continuous;self.scenario_rich.invalidate();self.pending_selection=Some(self.selection);ui.close_menu();
+                    }
+                    if ui.button("서식 미리보기").clicked(){self.focus_mode=false;self.preview=!self.preview;ui.close_menu();}
+                    if ui.button("F1 도움말").clicked(){self.help=!self.help;ui.close_menu();}
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                    if ui.button(if self.focus_mode{"정보 패널 열기"}else{"집필 모드"}).clicked(){self.focus_mode=!self.focus_mode;}
+                });
             });
         });
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
@@ -894,7 +912,8 @@ impl Desktop {
                     p.buffer.text.chars().count(), if p.dirty() { "TXT 미저장" } else { "저장됨" }));
             }
         });
-        egui::SidePanel::left("objects").default_width(200.0).min_width(140.0).show(ctx, |ui| {
+        if !self.focus_mode {
+        egui::SidePanel::left("objects").default_width(180.0).min_width(140.0).show(ctx, |ui| {
             ui.heading("오브젝트");
             ui.add(TextEdit::singleline(&mut self.filter).id(index_id).hint_text("검색"));
             if let Some(p) = &self.project {
@@ -910,7 +929,7 @@ impl Desktop {
                 });
             }
         });
-        egui::SidePanel::right("details").default_width(260.0).min_width(180.0).show(ctx, |ui| {
+        egui::SidePanel::right("details").default_width(220.0).min_width(180.0).show(ctx, |ui| {
             ui.heading(if self.preview { "서식 미리보기" } else { "상세 정보" });
             if ui.interact(ui.available_rect_before_wrap(), detail_id, egui::Sense::focusable_noninteractive()).has_focus() {
                 ui.label("F6 · Esc: 원고로 이동");
@@ -943,14 +962,13 @@ impl Desktop {
                             }
                         }
                     } else {
-                        ui.label("[[이름]] · [[장소:서울역]]");
-                        ui.label("[[별칭|이름]] · // 메모");
-                        ui.label("@@ 대사 @@ · ## 지문 ## · ₩₩ 나레이션 ₩₩");
+                        ui.label("오브젝트를 선택하면 등장 위치와 상세 정보가 표시됩니다.");
                     }
                 });
             }
         });
-        egui::CentralPanel::default().show(ctx, |ui| {
+        }
+        egui::CentralPanel::default().frame(theme::desk_frame(ctx)).show(ctx, |ui| {
             if let Some(p) = &mut self.project {
                 ui.horizontal_wrapped(|ui|{
                     ui.heading(&p.title);
@@ -1225,6 +1243,12 @@ fn install_korean_font(ctx: &egui::Context) {
         fonts.families.entry(egui::FontFamily::Monospace).or_default().push(id.clone());
     }
     let fallback=fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default();
+    let mut writing=Vec::new();
+    if let Some((_,id))=loaded.iter().find(|(name,_)|["바탕","AppleMyungjo","Noto Serif CJK","Times New Roman"].contains(name)){
+        writing.push(id.clone());
+    }
+    writing.extend(fallback.iter().filter(|id|!writing.contains(id)).cloned().collect::<Vec<_>>());
+    fonts.families.insert(egui::FontFamily::Name("repo-writing".into()),writing);
     for (_,id) in loaded{
         let mut family=vec![id.clone()];
         family.extend(fallback.iter().filter(|f|*f!=&id).cloned());
@@ -1251,9 +1275,10 @@ fn main() -> eframe::Result<()> {
             .with_min_inner_size([800.0, 480.0]).with_drag_and_drop(true),
         ..Default::default()
     };
-    eframe::run_native("repo · Rust Desktop Preview", options, Box::new(|cc| {
+    eframe::run_native("repo · 집필실", options, Box::new(|cc| {
         install_korean_font(&cc.egui_ctx);
-        Ok(Box::new(Desktop::default()))
+        theme::install(&cc.egui_ctx);
+        Ok(Box::new(Desktop{focus_mode:true,..Default::default()}))
     }))
 }
 

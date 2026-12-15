@@ -498,7 +498,7 @@ impl State{
         if self.scenario{scenario_body(text,b)}else{body(text,b)}
     }
     fn font(&self,code:bool,heading:usize)->FontId{
-        let size=self.size.unwrap_or(15.0)+if heading>0{(7.0-heading as f32).max(1.0)*1.7}else{0.0};
+        let size=self.size.unwrap_or(16.0)+if heading>0{(7.0-heading as f32).max(1.0)*1.7}else{0.0};
         let family=if code||self.font==1{FontFamily::Monospace}else if let Some(face)=&self.face{FontFamily::Name(face.clone().into())}else{FontFamily::Proportional};
         FontId::new(size,family)
     }
@@ -564,9 +564,9 @@ impl State{
             if self.scenario {
                 let role=prefix.as_deref().unwrap_or("").trim_start();
                 for section in &mut job.sections{
-                    if role.starts_with("@@"){section.format.color=Color32::from_rgb(70,140,220);}
+                    if role.starts_with("@@"){section.format.color=crate::theme::INK;}
                     else if role.starts_with("##"){section.format.italics=true;}
-                    else if role.starts_with("₩₩")||role.starts_with("\\\\"){section.format.color=Color32::from_rgb(110,150,95);}
+                    else if role.starts_with("₩₩")||role.starts_with("\\\\"){section.format.color=crate::theme::ACCENT;}
                     else if role.starts_with("//"){section.format.color=ui.visuals().weak_text_color();section.format.italics=true;}
                 }
             }
@@ -598,7 +598,7 @@ impl State{
                         let x0=if k==ar{g.pos_from_cursor(&a).left()}else{row.rect.left()};
                         let x1=if k==br{g.pos_from_cursor(&b).left()}else{row.rect.right()};
                         let rect=egui::Rect::from_min_max(egui::pos2(x0.min(x1),row.rect.top()),egui::pos2(x0.max(x1),row.rect.bottom())).translate(output.galley_pos.to_vec2());
-                        ui.painter().rect_filled(rect,0.0,Color32::from_rgba_unmultiplied(64,135,224,85));
+                        ui.painter().rect_filled(rect,0.0,Color32::from_rgba_unmultiplied(149,120,83,65));
                     }
                 }
             }
@@ -645,18 +645,21 @@ impl State{
         let mut add_table=false;
         let blocks=document::blocks(text);let tables=table_rows(text,&blocks);
         let table_target=self.table_target.and_then(|(i,j)|tables.get(i)?.as_ref().filter(|r|!r.skip&&j<r.cells.len()).map(|r|(i,j,r.group,r.cells.len(),r.header)));
-        let faces=ui.fonts(|f|f.families()).into_iter().filter_map(|f|match f{FontFamily::Name(n) if n.starts_with("repo-face:")=>Some(n.to_string()),_=>None}).collect::<Vec<_>>();
-        if self.face.as_ref().is_some_and(|n|!faces.contains(n)){self.face=None;}
+        let available=ui.fonts(|f|f.families());
+        if self.font==0&&self.face.is_none()&&available.contains(&FontFamily::Name("repo-writing".into())){self.face=Some("repo-writing".into());}
+        let faces=available.into_iter().filter_map(|f|match f{FontFamily::Name(n) if n.starts_with("repo-face:")=>Some(n.to_string()),_=>None}).collect::<Vec<_>>();
+        if self.face.as_ref().is_some_and(|n|n!="repo-writing"&&!faces.contains(n)){self.face=None;}
         ui.horizontal_wrapped(|ui|{
-            let selected=if self.font==1{"고정폭"}else{self.face.as_deref().and_then(|n|n.strip_prefix("repo-face:")).unwrap_or("기본 고딕")};
+            let selected=if self.font==1{"고정폭"}else if self.face.as_deref()==Some("repo-writing"){"집필 명조"}else{self.face.as_deref().and_then(|n|n.strip_prefix("repo-face:")).unwrap_or("기본 고딕")};
             egui::ComboBox::from_id_salt("md-font").selected_text(selected).show_ui(ui,|ui|{
-                if ui.selectable_label(self.font==0&&self.face.is_none(),"기본 고딕").clicked(){self.font=0;self.face=None;}
+                if ui.selectable_label(self.face.as_deref()==Some("repo-writing"),"집필 명조 (설치 글꼴)").clicked(){self.font=0;self.face=None;}
+                if ui.selectable_label(self.font==2&&self.face.is_none(),"기본 고딕").clicked(){self.font=2;self.face=None;}
                 if ui.selectable_label(self.font==1,"고정폭").clicked(){self.font=1;self.face=None;}
                 for face in faces{
                     if ui.selectable_label(self.face.as_deref()==Some(face.as_str()),face.strip_prefix("repo-face:").unwrap_or(&face)).clicked(){self.font=0;self.face=Some(face);}
                 }
             });
-            let mut size=self.size.unwrap_or(15.0);
+            let mut size=self.size.unwrap_or(16.0);
             if ui.add(egui::DragValue::new(&mut size).range(9.0..=28.0).suffix(" pt")).changed(){self.size=Some(size);}
             ui.separator();
             if ui.button(if self.overwrite{"OVR · 덮어쓰기"}else{"INS · 삽입"}).on_hover_text("Insert: 삽입 / 덮어쓰기 전환").clicked(){self.overwrite=!self.overwrite;}
@@ -664,9 +667,9 @@ impl State{
             let kinds:&[(&str,&str)]=if self.scenario{
                 &[("본문",""),("장면","# "),("대사","@@ "),("지문","## "),("나레이션","₩₩ "),("메모","// ")]
             }else{&[("본문",""),("제목 1","# "),("제목 2","## "),("제목 3","### "),("목록","- "),("인용","> ")]};
-            for &(label,kind) in kinds{
-                if ui.button(label).clicked(){block_op=Some(kind);}
-            }
+            ui.menu_button("문단 서식",|ui|{
+                for &(label,kind) in kinds{if ui.button(label).clicked(){block_op=Some(kind);ui.close_menu();}}
+            });
             ui.menu_button("표",|ui|{
                 if ui.button("표 삽입 (3열 × 3행)").clicked(){add_table=true;ui.close_menu();}
                 if let Some((i,j,group,count,header))=table_target{
@@ -679,9 +682,11 @@ impl State{
                 }else{ui.small("셀을 선택하면 행·열 메뉴가 활성화됩니다.");}
             });
             if !self.scenario{
-                for (label,mark) in [("B",Mark::Bold),("I",Mark::Italic),("S",Mark::Strike),("Code",Mark::Code)]{
-                    if ui.button(label).clicked(){op=Some(mark);}
-                }
+                ui.menu_button("글자 서식",|ui|{
+                    for (label,mark) in [("굵게",Mark::Bold),("기울임",Mark::Italic),("취소선",Mark::Strike),("코드",Mark::Code)]{
+                        if ui.button(label).clicked(){op=Some(mark);ui.close_menu();}
+                    }
+                });
             }
         });
         if add_table{
