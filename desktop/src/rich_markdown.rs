@@ -521,7 +521,7 @@ impl State{
     }
     pub fn invalidate(&mut self){self.active=None;self.fields.clear();self.next_fields.clear();self.focus=None;self.goal_x=None;self.source_jump=None;self.scroll_target=None;self.selection_anchor=None;self.selection_head=None;self.table_target=None;self.table_widths.clear();self.mouse_anchor=None;self.mouse_crossed=false;self.ime=Default::default();self.session=self.session.wrapping_add(1);}
     pub fn filter_input(&mut self,ctx:&egui::Context)->bool{
-        let owns=ctx.memory(|m|self.fields.iter().any(|f|m.has_focus(f.id))||(m.focused().is_none()&&self.selection_head.is_some()));
+        let owns=ctx.input(|i|i.focused)&&(self.selection_head.is_some()||ctx.memory(|m|self.fields.iter().any(|f|m.has_focus(f.id))));
         ctx.input_mut(|i|self.ime.filter(&mut i.events,owns))
     }
     pub fn restore_history_focus(&mut self,ctx:&egui::Context){
@@ -898,6 +898,9 @@ impl State{
             }
         }
         if released{self.mouse_anchor=None;self.mouse_crossed=false;}
+        if ui.input(|i|!i.focused||i.events.iter().any(|e|matches!(e,Event::Key{key:Key::Tab|Key::Escape,pressed:true,..}))){
+            self.clear_selection();self.mouse_anchor=None;self.mouse_crossed=false;self.focus=None;
+        }
         // The selection belongs to the document, not to a particular
         // TextEdit. egui can drop native focus when the active field crosses
         // a clipped page boundary. Keep the logical selection until an
@@ -907,7 +910,6 @@ impl State{
         let logical_index=self.selection_head.and_then(|head|self.fields.iter().position(|f|f.slot==head.slot));
         // The logical endpoint is authoritative even when egui still reports
         // focus on the preceding field. Never navigate from its stale cursor.
-        if focused.is_some()&&native_index.is_none(){return None;}
         let index=logical_index.or(native_index)?;
         if logical_index.is_some(){
             if let Some(head)=self.selection_head{
@@ -1196,11 +1198,8 @@ impl State{
         // processed the frame, including an endpoint below the viewport.
         if let Some(head)=self.selection_head{
             if let Some(f)=self.fields.iter().find(|f|f.slot==head.slot){
-                let native=ui.memory(|m|m.focused());
-                if native.is_none()||self.fields.iter().any(|g|Some(g.id)==native){
-                    let at=head.offset.saturating_sub(f.part.start).min(f.part.end-f.part.start);
-                    set_cursor(ui.ctx(),f.id,at,at);
-                }
+                let at=head.offset.saturating_sub(f.part.start).min(f.part.end-f.part.start);
+                set_cursor(ui.ctx(),f.id,at,at);
             }
         }
         if self.scenario && change.is_none(){self.apply_source_jump(ui.ctx(),text);}
@@ -1328,7 +1327,7 @@ mod tests{
             set_cursor(&ctx,state.fields[0].id,1,1);frame(&mut state,&mut text,vec![]);
             for expected_selection in ["나","나\n","나\n다"]{
                 frame(&mut state,&mut text,vec![key(Key::ArrowRight,Modifiers::SHIFT)]);
-                assert_eq!(state.selection_text().as_deref(),Some(expected_selection),"scenario={scenario}, head={:?}, anchor={:?}",state.selection_head,state.selection_anchor);
+                assert_eq!(state.selection_text().as_deref(),Some(expected_selection),"scenario={scenario}, head={:?}, anchor={:?}, focused={:?}",state.selection_head,state.selection_anchor,ctx.memory(|m|m.focused()));
             }
             frame(&mut state,&mut text,vec![key(Key::ArrowLeft,Modifiers::SHIFT)]);
             assert_eq!(state.selection_text().as_deref(),Some("나\n"));
