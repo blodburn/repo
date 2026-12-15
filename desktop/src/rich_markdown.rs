@@ -905,8 +905,11 @@ impl State{
         let focused=ui.memory(|m|m.focused());
         let native_index=self.fields.iter().position(|f|Some(f.id)==focused);
         let logical_index=self.selection_head.and_then(|head|self.fields.iter().position(|f|f.slot==head.slot));
-        let index=native_index.or_else(||if focused.is_none(){logical_index}else{None})?;
-        if native_index.is_none(){
+        // The logical endpoint is authoritative even when egui still reports
+        // focus on the preceding field. Never navigate from its stale cursor.
+        if focused.is_some()&&native_index.is_none(){return None;}
+        let index=logical_index.or(native_index)?;
+        if logical_index.is_some(){
             if let Some(head)=self.selection_head{
                 let f=&self.fields[index];
                 let at=head.offset.saturating_sub(f.part.start).min(f.part.end-f.part.start);
@@ -948,10 +951,14 @@ impl State{
             }
         }
         let field=self.fields[index].clone();
-        let cursor=field.selection.unwrap_or_else(||{
+        let cursor=if let Some(head)=self.selection_head.filter(|head|head.slot==field.slot){
+            let at=head.offset.saturating_sub(field.part.start).min(field.part.end-field.part.start);
+            let c=field.galley.from_ccursor(egui::text::CCursor::new(at));
+            egui::text::CursorRange{primary:c,secondary:c}
+        }else{field.selection.unwrap_or_else(||{
             let c=field.galley.end();
             egui::text::CursorRange{primary:c,secondary:c}
-        });
+        })};
         if field.slot.cell.is_none(){
             let mut paste=None;
             ui.input_mut(|i|i.events.retain(|e|{
@@ -1319,7 +1326,13 @@ mod tests{
             let key=|key,modifiers|Event::Key{key,physical_key:Some(key),pressed:true,repeat:false,modifiers};
             frame(&mut state,&mut text,vec![]);
             set_cursor(&ctx,state.fields[0].id,1,1);frame(&mut state,&mut text,vec![]);
-            for _ in 0..3{frame(&mut state,&mut text,vec![key(Key::ArrowRight,Modifiers::SHIFT)]);}
+            for expected_selection in ["나","나\n","나\n다"]{
+                frame(&mut state,&mut text,vec![key(Key::ArrowRight,Modifiers::SHIFT)]);
+                assert_eq!(state.selection_text().as_deref(),Some(expected_selection),"scenario={scenario}, head={:?}, anchor={:?}",state.selection_head,state.selection_anchor);
+            }
+            frame(&mut state,&mut text,vec![key(Key::ArrowLeft,Modifiers::SHIFT)]);
+            assert_eq!(state.selection_text().as_deref(),Some("나\n"));
+            frame(&mut state,&mut text,vec![key(Key::ArrowRight,Modifiers::SHIFT)]);
             assert_eq!(state.selection_text().as_deref(),Some("나\n다"));
             frame(&mut state,&mut text,vec![Event::Text("X".into())]);
             frame(&mut state,&mut text,vec![]);
