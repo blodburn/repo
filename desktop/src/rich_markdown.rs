@@ -115,6 +115,23 @@ fn scenario_body(text:&str,b:&Block)->(Range<usize>,String,usize,bool){
     let a=a.min(z);
     (b.range.start+a..b.range.start+z,line[..a].to_owned(),if kind==ElementKind::Scene{2}else{0},false)
 }
+// Presentation geometry only; the original scenario wrappers remain unchanged.
+fn screenplay_geometry(width:f32,prefix:&str,visible:&str)->(f32,f32,egui::Align){
+    let text=visible.trim();
+    if prefix.trim_start().starts_with("@@"){
+        if text.ends_with(':')&&text.chars().count()<=40&&text.matches(':').count()==1{
+            return (width*0.18,width*0.64,egui::Align::Center);
+        }
+        if text.starts_with('(')&&text.ends_with(')'){
+            return (width*0.27,width*0.49,egui::Align::Min);
+        }
+        return (width*0.18,width*0.64,egui::Align::Min);
+    }
+    if prefix.is_empty()&&matches!(text,"CUT TO:"|"FADE OUT:"|"DISSOLVE TO:"|"SMASH CUT TO:"){
+        return (0.0,width,egui::Align::Max);
+    }
+    (0.0,width,egui::Align::Min)
+}
 fn scenario_enter(text:&str,span:Range<usize>,selection:Range<usize>,prefix:&str)->(Range<usize>,String,usize){
     let runs=scenario_runs(&text[span.clone()]);
     let n=visible(&runs).chars().count();let a=selection.start.min(n);let b=selection.end.max(a).min(n);
@@ -1121,12 +1138,12 @@ impl State{
                 continue;
             }
             if matches!(b.kind,Kind::Fence(_)|Kind::Rule){pieces.push(Piece{block:i,part:0,ranges:vec![0..0],height:22.0});continue;}
-            let (span,_,heading,code)=self.body(text,b);
+            let (span,prefix,heading,code)=self.body(text,b);
             let raw=&text[span];
             let runs=self.runs(raw,code);
             let font=self.font(code,heading);
-            let content_width=if matches!(b.kind,Kind::List|Kind::Quote){width-24.0}else{width};
-            for (part,(range,h)) in self.split(ui,&runs,&font,heading>0,content_width-4.0,capacity-6.0).into_iter().enumerate(){
+            let content_width=if self.scenario{screenplay_geometry(width,&prefix,&visible(&runs)).1}else if matches!(b.kind,Kind::List|Kind::Quote){width-24.0}else{width};
+            for (part,(range,h)) in self.split(ui,&runs,&font,heading>0&&!self.scenario,content_width-4.0,capacity-6.0).into_iter().enumerate(){
                 pieces.push(Piece{block:i,part,ranges:vec![range],height:h+5.0});
             }
         }
@@ -1188,14 +1205,15 @@ impl State{
                         let (span,prefix,heading,code)=self.body(text,b);
                         let font=self.font(code,heading);
                         let label=if matches!(b.kind,Kind::List){if prefix.trim_start().starts_with(['-','*','+']){"•".to_owned()}else{prefix.trim().to_owned()}}else if matches!(b.kind,Kind::Quote){"│".into()}else{String::new()};
-                        let inner=if !label.is_empty(){
+                        let (indent,field_width,align)=if self.scenario{screenplay_geometry(width,&prefix,&visible(&self.runs(&text[span.clone()],code)))}else{(0.0,width,egui::Align::Min)};
+                        let inner=if self.scenario{egui::Rect::from_min_size(rect.min+egui::vec2(indent,0.0),egui::vec2(field_width,rect.height()))}else if !label.is_empty(){
                             if piece.part==0{ui.painter().text(rect.left_top(),egui::Align2::LEFT_TOP,label,font.clone(),ui.visuals().text_color());}
                             egui::Rect::from_min_max(rect.min+egui::vec2(24.0,0.0),rect.max)
                         }else{rect};
                         if code{ui.painter().rect_filled(inner,0.0,ui.visuals().faint_bg_color);}
                         let mut child=ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
                         child.set_clip_rect(inner.intersect(ui.clip_rect()));
-                        if let Some(v)=self.field(&mut child,text,span,piece.ranges[0].clone(),id,Slot{block:i,part:piece.part,cell:None},font,heading>0,code,Some(prefix),inner.width(),egui::Align::Min,false){change=Some(v);}
+                        if let Some(v)=self.field(&mut child,text,span,piece.ranges[0].clone(),id,Slot{block:i,part:piece.part,cell:None},font,heading>0&&!self.scenario,code,Some(prefix),inner.width(),align,false){change=Some(v);}
                     }
                 });
             }
@@ -1248,6 +1266,16 @@ fn body(text:&str,b:&Block)->(Range<usize>,String,usize,bool){
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn screenplay_layout_geometry(){
+        assert_eq!(screenplay_geometry(400.0,"# ","INT. 역 - 밤"),(0.0,400.0,egui::Align::Min));
+        let (x,w,align)=screenplay_geometry(400.0,"@@ ","기다렸어?");
+        assert!((x-72.0).abs()<0.01&&(w-256.0).abs()<0.01);
+        assert_eq!(align,egui::Align::Min);
+        assert_eq!(screenplay_geometry(400.0,"@@ ","민준:").2,egui::Align::Center);
+        assert!(screenplay_geometry(400.0,"@@ ","(잠시 침묵)").0>x);
+        assert_eq!(screenplay_geometry(400.0,"","CUT TO:").2,egui::Align::Max);
+    }
     #[test]
     fn screenplay_uses_uniform_twelve_point_type(){
         let mut state=State::default();state.scenario=true;
