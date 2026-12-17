@@ -1,0 +1,82 @@
+name: Publish REPO Rust GUI v0.4.4
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-rust-gui-044.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: publish-repo-v044
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: v0.4.4
+      VERIFIED_SHA: bf87518e45de7a1e0614059971c236b0793d9da3
+      RELEASE_SHA: a678900822a61c11df5e8ff028ad763ce2cf4b9e
+      CI_RUN: '49592214274'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check source and verified CI run
+        shell: bash
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$RELEASE_SHA" HEAD
+          test "$(git rev-parse "$RELEASE_SHA^{tree}")" = "$(git rev-parse "$VERIFIED_SHA^{tree}")"
+          gh run view "$CI_RUN" --repo "$GITHUB_REPOSITORY" --json headSha,conclusion,status > run.json
+          jq -e --arg sha "$VERIFIED_SHA" '.headSha == $sha and .conclusion == "success" and .status == "completed"' run.json
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already exists; refusing to overwrite."
+            exit 1
+          fi
+      - name: Download exact verified Windows and macOS binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/windows dist/macos
+          gh run download "$CI_RUN" --repo "$GITHUB_REPOSITORY" --name repo-desktop-preview-windows-2022 --dir dist/windows
+          gh run download "$CI_RUN" --repo "$GITHUB_REPOSITORY" --name repo-desktop-preview-macos-latest --dir dist/macos
+          (cd dist/windows && sha256sum -c repo-Rust-GUI-Windows-x64.exe.sha256)
+          (cd dist/macos && sha256sum -c repo-Rust-GUI-macOS.zip.sha256)
+          file dist/windows/repo-Rust-GUI-Windows-x64.exe
+          unzip -t dist/macos/repo-Rust-GUI-macOS.zip
+      - name: Publish release with all checked assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > notes.md <<'EOF'
+          # REPO v0.4.4 — Writing Room and shared visual editor
+          ## Changes
+          - Warm gray-brown A4 paper, subtle grain, dark brown ink and compact menus.
+          - Focused writing mode with collapsible scenario information panels.
+          - Classic screenplay typography: installed Courier-style bold typewriter fonts, default 12 pt, Korean glyph fallback.
+          - Scene and action use the full body width; dialogue uses a narrower indented column, explicit speaker cue lines are centered, parentheticals are further indented and recognized transitions align right.
+          - Shared visual editor for Markdown and scenario documents; preserve Markdown or existing TXT/SQLite source.
+          - Continuous arrow navigation, Shift and mouse selection, Ctrl/Cmd+A, undo/redo, semantic Enter, paragraph joins and Insert overwrite.
+          - Editable pipe tables, row/column operations, alignment, resizable widths, horizontal merge/split and printed table borders.
+          - Existing A4 margin presets and PDF export remain available.
+          
+          ## Downloads
+          - macOS ARM64 ZIP containing repo.app (ad-hoc signed, not notarized; not universal).
+          - Windows x64 portable EXE.
+          - SHA-256 checksum files.
+          
+          ## Verification and limitations
+          Exact verified packages from successful CI run 49592214274, attempt 3. macOS and Windows builds/tests, Linux GUI smoke and PDF rendering passed. TUI and SQLite CI 49592214228 also passed. Internal crate/bundle version metadata remains 0.4.2 to preserve the verified binaries; release tag is v0.4.4.
+          Exact scanned font is not identified; typewriter and Korean glyph appearance depends on installed fonts. No font files are redistributed. Native macOS/Windows visual acceptance and Korean IME acceptance remain to be checked. PDF uses the existing Korean CID text engine; screen and PDF typography/pagination may differ. Horizontal cell merging uses hidden Markdown comments; vertical merges are not implemented. Column widths and display preferences are session-local. Existing inline speaker-and-dialogue syntax is not automatically split into separate cue and dialogue lines. Complex structured selection and rich formatting remain limited.
+          EOF
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$RELEASE_SHA" --title "REPO v0.4.4 — Rust Desktop GUI" --notes-file notes.md --draft \
+            dist/windows/repo-Rust-GUI-Windows-x64.exe \
+            dist/windows/repo-Rust-GUI-Windows-x64.exe.sha256 \
+            dist/macos/repo-Rust-GUI-macOS.zip \
+            dist/macos/repo-Rust-GUI-macOS.zip.sha256
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets,isDraft > draft.json
+          jq -e '.isDraft == true and (.assets | length) == 4 and all(.assets[]; .size > 0)' draft.json
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url,tagName,isDraft,assets
