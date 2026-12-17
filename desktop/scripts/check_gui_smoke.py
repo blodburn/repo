@@ -49,9 +49,10 @@ for name in ("scenario-print", "markdown-print"):
         check_text(name, text)
     else:
         normalized = "".join(text.split())
-        for expected in ("한글문서", "강조본문", "//keep_me", "fnmain(){}", "이어붙인문서"):
+        for expected in ("한글문서", "강조본문", "표검증", "100", "병합확인", "//keep_me", "fnmain(){}", "이어붙인문서"):
             assert expected in normalized, (expected, text)
-        assert "**" not in text and "```" not in text
+        assert "**" not in text and "```" not in text and "repo-colspan" not in text
+        assert b"re S Q" in Path(pdf).read_bytes(), "PDF table borders missing"
         assert (root / "b.md").read_text(encoding="utf-8") == "## 이어붙인 문서\n"
     assert re.search(r"1\s*/\s*\d+", text), (name, text)
     subprocess.run(["pdftoppm", "-f", "1", "-l", "1", "-r", "96", "-png", pdf,

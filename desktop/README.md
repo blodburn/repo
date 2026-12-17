@@ -113,3 +113,21 @@ The font preference is for the visual editor, not a font embedded in .md or PDF.
 Settings are currently session-local. Complex nested Markdown, cross-block
 selection, image layout, true Word-compatible rich editing and exact screen/PDF
 layout parity still require further work. Native drag/drop still needs acceptance.
+
+## Visual Markdown keyboard controls
+
+Arrow keys navigate across visible wrapped rows, paragraphs, table cells and page boundaries. Ctrl/Cmd+Z undoes document edits; Ctrl/Cmd+U, Ctrl/Cmd+Y or Ctrl/Cmd+Shift+Z redoes them. Enter splits a paragraph, leaves headings for normal body text, continues lists/quotes and indented code, and advances between table cells. Insert toggles INS/OVR; OVR replaces whole graphemes in the current editable field only, without overwriting structural boundaries. Native Korean composition is filtered until commit. Shift+arrow selects visible text across paragraphs and pages. Copy/Cut and single-line replacement use the shared selection; Backspace/Delete join ordinary adjacent paragraphs. Multi-cell deletion clears selected cell contents without removing table delimiters. Cross-table/code-structure replacement and multiline replacement of multi-paragraph selections are guarded.
+
+## Shared visual editor for scenario and Markdown
+
+Scenario and Markdown now use the same visual page editor by default. The scenario adapter hides scene/dialogue/description/narration/note wrappers and displays explicit object names while retaining their original syntax and category in the existing TXT/SQLite persistence path. Scenario toolbar buttons change paragraph type. The source view remains available for compatibility and recovery. Direction keys, Insert and document history work through the shared visual surface. The common engine now supports cross-paragraph keyboard selection and ordinary paragraph joins in both modes. Mouse drag selection across visible fields and multiline paste for ordinary paragraphs have been added; autoscroll drag and complex structured selection, arbitrary rich formatting persisted in Markdown are not implemented; native IME and real-project acceptance remain required.
+
+## Table editing and print geometry
+
+Both visual modes support pipe tables, editable cells, a Table menu for inserting tables and rows/columns, column alignment, and dragging header dividers. Column widths are session-only and shared with print preview and PDF. Table operations preserve cell markup but normalize the table delimiters. Horizontal cell merge and split use a hidden `<!--repo-colspan:N-->` annotation and preserve all cell text. Other Markdown readers display the underlying unmerged grid; vertical merges are not implemented. Column insertion/deletion is disabled while any row is merged to protect the structure. Ctrl/Cmd+A selects the document's visible fields. Complex structured replacement remains guarded. Printed table boxes and text use the same column widths, but PDF line wrapping uses conservative font metrics rather than exact on-screen metrics.
+
+## Writing room appearance
+
+The default native window opens in a quiet writing mode with a warm gray-brown workspace, softly aged A4 paper, brown-black ink and subdued controls. Scenario object/detail panels can be restored with the information-panel button or F6. File, edit and view commands remain available in compact menus. The visual editor defaults to an installed serif family when available, with Korean fallback; existing font and margin controls remain. Paper styling and grain are display-only; PDF retains white paper and existing geometry. No font files are packaged.
+
+Screenplay typography defaults to uniform 12 pt typewriter-style text using installed Courier Prime Bold, Courier New Bold, Liberation Mono Bold or Courier New, with Korean coding/serif fallback where available. The font menu allows switching to this stack in Markdown too. Exact scanned typeface is not identified, and PDF continues to use the existing CID text engine rather than the screen font.

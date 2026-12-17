@@ -258,25 +258,17 @@ pub fn paper_with(ui:&mut egui::Ui,number:usize,total:usize,settings:PageSetting
     ui.horizontal(|ui|{
         ui.add_space(left);
         let (sheet,_)=ui.allocate_exact_size(egui::vec2(PAGE_WIDTH,PAGE_HEIGHT),egui::Sense::hover());
-        let color=if ui.visuals().dark_mode{Color32::from_gray(29)}else{Color32::WHITE};
-        ui.painter().rect_filled(sheet,0.0,color);
-        ui.painter().rect_stroke(sheet,0.0,egui::Stroke::new(1.0_f32,ui.visuals().widgets.noninteractive.bg_stroke.color),egui::StrokeKind::Inside);
+        crate::theme::paint_paper(ui,sheet);
         let body=egui::Rect::from_min_size(sheet.min+egui::vec2(settings.x(),settings.y()),egui::vec2(settings.width(),settings.height()));
-        // Show light margin corner guides on screen only.
-        for (x,y,sx,sy) in [(body.left(),body.top(),-1.0,-1.0),(body.right(),body.top(),1.0,-1.0),(body.left(),body.bottom(),-1.0,1.0),(body.right(),body.bottom(),1.0,1.0)]{
-            let at=egui::pos2(x,y);
-            let stroke=egui::Stroke::new(0.7_f32,ui.visuals().widgets.noninteractive.bg_stroke.color);
-            ui.painter().line_segment([at,at+egui::vec2(sx*8.0,0.0)],stroke);
-            ui.painter().line_segment([at,at+egui::vec2(0.0,sy*8.0)],stroke);
-        }
         let mut child=ui.new_child(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)));
+        child.style_mut().visuals=crate::theme::visuals();
         child.set_clip_rect(body.intersect(ui.clip_rect()));
         child.set_width(body.width());
         draw(&mut child);
         ui.painter().text(egui::pos2(sheet.center().x,sheet.bottom()-settings.bottom_pt()/2.0),egui::Align2::CENTER_CENTER,
-            format!("{number} / {total}"),egui::FontId::proportional(11.0),ui.visuals().weak_text_color());
+            if total>1{format!("{number}")}else{String::new()},egui::FontId::proportional(10.0),crate::theme::MUTED);
     });
-    ui.add_space(18.0);
+    ui.add_space(22.0);
 }
 
 fn inline(ui: &egui::Ui, text: &str, size: f32, bold: bool, italic: bool) -> egui::text::LayoutJob {
@@ -481,6 +473,15 @@ impl Markdown {
     }
     pub fn undo(&mut self, redo: bool) {
         self.finish();self.rich.invalidate();
+        self.apply_history(redo);
+    }
+    pub fn undo_with_focus(&mut self,redo:bool,ctx:&egui::Context){
+        self.finish();
+        if if redo {self.redo.is_empty()} else {self.undo.is_empty()} {return;}
+        self.rich.restore_history_focus(ctx);
+        self.apply_history(redo);
+    }
+    fn apply_history(&mut self,redo:bool){
         let (from,to) = if redo { (&mut self.redo,&mut self.undo) } else { (&mut self.undo,&mut self.redo) };
         if let Some(previous) = from.pop() { to.push(std::mem::replace(&mut self.text,previous)); }
     }
