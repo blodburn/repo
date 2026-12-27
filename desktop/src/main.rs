@@ -20,11 +20,11 @@ mod printing;
 #[cfg(feature = "gui-smoke")]
 mod smoke;
 
-use std::{fs, io::Write, path::{Path, PathBuf}};
+use std::{collections::HashSet, fs, io::Write, path::{Path, PathBuf}, time::Duration};
 use eframe::egui::{self, Color32, Key, Modifiers, RichText, TextEdit};
 use editor::EditorBuffer;
 use journal::{HistoryItem, Journal};
-use repo_core::{ObjectEngine, ProjectLayout, parse_line, ElementKind};
+use repo_core::{ObjectEngine, ProjectLayout, parse_line, extract_explicit_objects, ElementKind};
 use repo_core::export::{export_clean_text, ExportOptions};
 
 // Find one minimal replacement using UTF-8 scalar boundaries, not byte indices
@@ -202,6 +202,7 @@ struct Project {
     buffer: EditorBuffer,
     journal: Journal,
     engine: ObjectEngine,
+    indexed_markers: HashSet<(String, String, Option<String>)>,
     last_disk: Option<String>,
     title: String,
     recovery: bool,
@@ -236,7 +237,7 @@ impl Project {
         let title = journal.title()?.unwrap_or_else(||
             root.file_name().and_then(|s| s.to_str()).unwrap_or("새 작품").to_owned());
         let mut project = Self { _write_lock: write_lock, layout, buffer: EditorBuffer::new(restored), journal,
-            engine: ObjectEngine::new(), last_disk, title, recovery };
+            engine: ObjectEngine::new(), indexed_markers: HashSet::new(), last_disk, title, recovery };
         project.reindex()?;
         Ok(project)
     }
@@ -247,15 +248,39 @@ impl Project {
             engine.register_with_id(&object.id, &object.name, &object.category);
             for alias in object.aliases { engine.add_alias(&object.id, &alias); }
         }
-        for line in self.buffer.text.lines() {
-            for object in parse_line(line).explicit_objects {
-                let id = engine.register(&object.name, &object.object_type);
-                if let Some(alias) = &object.alias { engine.add_alias(&id, alias); }
-                self.journal.save_object(&id, &object.name, &object.object_type,
-                    object.alias.as_deref())?;
+        self.engine = engine;
+        self.indexed_markers.clear();
+        self.index_objects()
+    }
+
+    // The journal is the source of persistent IDs. Objects survive deletion
+    // of a mention. Only previously unseen declarations need a DB transaction.
+    fn index_objects(&mut self) -> Result<(), String> {
+        for line in self.buffer.text.lines().filter(|line| line.contains("[[")) {
+            for object in extract_explicit_objects(line) {
+                let key = (object.name, object.object_type, object.alias);
+                if self.indexed_markers.contains(&key) { continue; }
+                let (name, category, alias) = &key;
+                let existing = self.engine.lookup(name).map(str::to_owned);
+                let id = self.engine.register(name, category);
+                let new_alias = alias.as_deref().is_some_and(|a| self.engine.lookup(a).is_none());
+                // Persist before recording the marker. If the DB fails, reload
+                // the persistent engine before the next attempt.
+                if existing.is_none() || new_alias {
+                    if let Err(error) = self.journal.save_object(&id, name, category, alias.as_deref()) {
+                        self.engine = ObjectEngine::new();
+                        for object in self.journal.load_objects()? {
+                            self.engine.register_with_id(&object.id, &object.name, &object.category);
+                            for a in object.aliases { self.engine.add_alias(&object.id, &a); }
+                        }
+                        self.indexed_markers.clear();
+                        return Err(error);
+                    }
+                }
+                if let Some(alias) = alias { self.engine.add_alias(&id, alias); }
+                self.indexed_markers.insert(key);
             }
         }
-        self.engine = engine;
         Ok(())
     }
 
@@ -263,7 +288,7 @@ impl Project {
         if self.buffer.text == new { return Ok(()); }
         let (start, end, new_end) = replacement(&self.buffer.text, new);
         self.buffer.change(&mut self.journal, start, end, &new[start..new_end])?;
-        self.reindex()
+        self.index_objects()
     }
 
     fn restore_deleted(&mut self, at: usize, deleted: &str) -> Result<usize, String> {
@@ -283,12 +308,12 @@ impl Project {
 
     fn undo(&mut self) -> Result<(), String> {
         self.buffer.undo(&mut self.journal)?;
-        self.reindex()
+        self.index_objects()
     }
 
     fn redo(&mut self) -> Result<(), String> {
         self.buffer.redo(&mut self.journal)?;
-        self.reindex()
+        self.index_objects()
     }
 
     fn dirty(&self) -> bool {
@@ -321,6 +346,78 @@ impl Project {
         let mut file = fs::OpenOptions::new().create_new(true).write(true)
             .open(path).map_err(|e| format!("새 파일로 내보내기 실패: {e}"))?;
         file.write_all(&bytes).and_then(|_| file.sync_all()).map_err(|e| e.to_string())
+    }
+}
+
+fn draft_directory() -> Result<PathBuf, String> {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .map(PathBuf::from).ok_or_else(|| "사용자 홈 폴더를 찾을 수 없습니다.".to_owned())?;
+    // Application data avoids the macOS Documents-folder access dialog.
+    let base = if cfg!(target_os="macos") { home.join("Library/Application Support") }
+        else if cfg!(windows) { std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(||home.join("AppData/Local")) }
+        else { std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(||home.join(".local/share")) };
+    Ok(base.join("REPO").join("Drafts"))
+}
+
+fn new_draft(base: &Path) -> Result<Project, String> {
+    fs::create_dir_all(base).map_err(|e| e.to_string())?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?.as_millis();
+    let root = base.join(format!("Draft-{stamp}-{}", std::process::id()));
+    fs::create_dir(&root).map_err(|e| e.to_string())?;
+    let mut project = Project::open(&root, true)?;
+    project.journal.set_title("새 작품")?;
+    project.title = "새 작품".into();
+    // A blank draft is clean: opening Markdown or another project is allowed.
+    project.save()?;
+    Ok(project)
+}
+
+#[derive(Default)]
+struct HoldGuide { start: Option<f64>, blocked: bool }
+impl HoldGuide {
+    fn update(&mut self, now: f64, held: bool, alone: bool, focused: bool) -> Option<f64> {
+        if !held { self.start = None; self.blocked = false; return None; }
+        if !alone || !focused { self.start = None; self.blocked = true; }
+        if self.blocked { return None; }
+        let start = *self.start.get_or_insert(now);
+        Some((3.0 - (now-start)).max(0.0))
+    }
+}
+
+fn guide_contents(ui: &mut egui::Ui, markdown: bool) {
+    let key = if cfg!(target_os="macos") { "⌘" } else { "Ctrl" };
+    ui.heading(if markdown { "Markdown 사용법" } else { "시나리오 사용법" });
+    ui.label(format!("{key} 키만 3초간 누르면 이 안내가 나타납니다. F1로 고정합니다."));
+    egui::Grid::new("guide-keys").striped(true).show(ui, |ui| {
+        for (action, suffix) in [("저장", "S"), ("실행 취소 / 다시 실행", "Z / Shift+Z"), ("인쇄 / PDF", "P")] {
+            ui.label(action); ui.monospace(format!("{key}+{suffix}")); ui.end_row();
+        }
+        if !markdown {
+            for (action, suffix) in [("새 작품 / 작품 열기", "N / O"), ("제목 수정", "T"), ("선택한 이름 등록", "Shift+O"), ("선택 오브젝트 다음 등장", "G"), ("미리보기 / 이력", "Shift+P / Shift+H")] {
+                ui.label(action); ui.monospace(format!("{key}+{suffix}")); ui.end_row();
+            }
+        }
+        ui.label("메뉴 열기 / 닫기"); ui.monospace("F2"); ui.end_row();
+        if !markdown { ui.label("정보 패널 전환"); ui.monospace("F6"); ui.end_row(); }
+        ui.label("삽입 / 덮어쓰기"); ui.monospace("Insert"); ui.end_row();
+    });
+    if !markdown {
+        ui.separator();
+        ui.strong("원고 문법 · 입력 예");
+        egui::Grid::new("guide-syntax").striped(true).show(ui, |ui| {
+            for (name, example) in [("장면", "# INT. 역 - 밤"), ("대사", "@@ 기다렸어? @@"), ("지문", "## 문이 열린다. ##"), ("나레이션", "₩₩ 그날 밤. ₩₩"), ("내보내기 제외 메모", "// 다음 장면 검토")] {
+                ui.label(name); ui.monospace(example); ui.end_row();
+            }
+        });
+        ui.separator();
+        ui.strong("오브젝트 연결");
+        ui.monospace("[[민준]]   [[장소:서울역]]");
+        ui.monospace("[[준|민준]]   [[물건:열쇠]]");
+        ui.label("이름을 선택하고 등록 단축키를 누르거나 위 문법을 입력합니다.");
+        ui.label("정보 패널을 열고 오브젝트를 선택합니다. 등록 이름과 별칭의 등장 위치를 볼 수 있습니다.");
+    } else {
+        ui.label("메뉴를 열어 MD 소스, 표, 글꼴, 페이지 설정을 변경합니다.");
     }
 }
 
@@ -359,6 +456,9 @@ struct Desktop {
     page_settings: document::PageSettings,
     scenario_rich: rich_markdown::State,
     focus_mode: bool,
+    menu_hidden: bool,
+    hold_guide: HoldGuide,
+    held_help: bool,
 }
 
 impl Desktop {
@@ -367,7 +467,9 @@ impl Desktop {
             self.status = "현재 원고를 먼저 저장하세요.".into();
             return;
         }
-        if let Some(root) = rfd::FileDialog::new().pick_folder() {
+        let mut dialog=rfd::FileDialog::new();
+        if !create { if let Ok(dir)=draft_directory() { if dir.is_dir() {dialog=dialog.set_directory(dir);} } }
+        if let Some(root) = dialog.pick_folder() {
             if let Err(error) = self.open_path(&root, create) {
                 self.status = error;
             }
@@ -379,6 +481,11 @@ impl Desktop {
             return Err("현재 원고를 먼저 저장하세요.".into());
         }
         let project = Project::open(root, create)?;
+        self.set_project(project);
+        Ok(())
+    }
+
+    fn set_project(&mut self, project: Project) {
         self.status = if project.recovery {
             "SQLite 복구본과 TXT가 다릅니다. TXT 백업 완료. 확인 후 저장하세요.".into()
         } else { "작품 열기 완료".into() };
@@ -398,11 +505,59 @@ impl Desktop {
         self.selection = (0, 0);
         self.manuscript_ime = ManuscriptIme::default();
         self.pending_selection = Some((0, 0));
-        Ok(())
+    }
+
+    fn new_blank(&mut self) {
+        if self.project.as_ref().is_some_and(Project::dirty) {
+            self.status = "현재 원고를 먼저 저장하세요.".into();
+            return;
+        }
+        match draft_directory().and_then(|base| new_draft(&base)) {
+            Ok(project) => { self.set_project(project); self.focus_mode = true; self.menu_hidden = true; self.status = "새 시나리오 · 바로 집필".into(); }
+            Err(error) => {self.status = format!("새 원고 폴더 오류: {error}"); self.menu_hidden = false;}
+        }
+    }
+
+    fn update_guide(&mut self, ctx: &egui::Context) {
+        let remaining = ctx.input(|i| {
+            let m=i.modifiers;
+            let mac=cfg!(target_os="macos");
+            let held=if mac { m.mac_cmd } else { m.ctrl };
+            let alone=!m.alt && !m.shift && (if mac { !m.ctrl } else { !m.mac_cmd })
+                && i.keys_down.is_empty() && !i.events.iter().any(|e| matches!(e, egui::Event::Key{pressed:true,..} | egui::Event::Text(_) | egui::Event::PointerButton{pressed:true,..}));
+            self.hold_guide.update(i.time, held, alone, i.focused)
+        });
+        self.held_help = remaining == Some(0.0);
+        if let Some(seconds) = remaining.filter(|t| *t > 0.0) { ctx.request_repaint_after(Duration::from_secs_f64(seconds)); }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1)) { self.help = !self.help; }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F2)) { self.menu_hidden = !self.menu_hidden; }
+    }
+
+    fn draw_guide(&mut self, ctx: &egui::Context) {
+        let markdown=self.markdown.is_some();
+        if self.help {
+            egui::Window::new("사용법 · F1").open(&mut self.help).default_width(420.0).show(ctx, |ui| {
+                egui::ScrollArea::vertical().max_height(540.0).show(ui, |ui| guide_contents(ui,markdown));
+            });
+        } else if self.held_help {
+            egui::Area::new(egui::Id::new("held-guide")).anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0,36.0))
+                .order(egui::Order::Foreground).interactable(false).show(ctx, |ui| {
+                    egui::Frame::window(ui.style()).show(ui, |ui| guide_contents(ui,markdown));
+                });
+        }
     }
 
     fn report(&mut self, result: Result<(), String>, success: &str) {
         self.status = match result { Ok(()) => success.into(), Err(e) => e };
+    }
+
+    fn reveal_project_folder(&mut self) {
+        if let Some(project)=&self.project {
+            let program=if cfg!(target_os="macos") {"open"} else if cfg!(windows) {"explorer"} else {"xdg-open"};
+            if let Err(error)=std::process::Command::new(program).arg(&project.layout.root).spawn() {
+                self.status=format!("작품 폴더 열기 실패: {error}");
+            }
+        }
     }
 
     fn save(&mut self) {
@@ -745,7 +900,9 @@ impl Desktop {
         let mut open = false;
         egui::TopBottomPanel::top("md-toolbar").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("repo").size(20.0).strong().color(theme::INK));
+                if ui.button(if self.menu_hidden {"☰ 메뉴"} else {"☰ 닫기"}).on_hover_text("F2").clicked() {self.menu_hidden=!self.menu_hidden;}
+                if ui.small_button("F1 사용법").clicked() {self.help=!self.help;}
+                if self.menu_hidden {return;}
                 ui.separator();
                 ui.menu_button("파일",|ui|{
                     if ui.button("시나리오로 돌아가기").clicked(){back=true;ui.close_menu();}
@@ -787,7 +944,7 @@ impl Desktop {
             ui.label(&self.status);
         });
         egui::CentralPanel::default().frame(theme::desk_frame(ctx)).show(ctx, |ui| {
-            if let Some(d) = &mut self.markdown { d.draw(ui,&mut self.page_settings); }
+            if let Some(d) = &mut self.markdown { d.rich.hide_toolbar=self.menu_hidden; d.draw(ui,&mut self.page_settings); }
         });
         self.draw_print(ctx);
         if self.md_close {
@@ -812,9 +969,10 @@ impl Desktop {
     }
 
     fn draw(&mut self, ctx: &egui::Context) {
+        self.update_guide(ctx);
         let files=ctx.input_mut(|i|std::mem::take(&mut i.raw.dropped_files));
         self.receive_file_drop(files);
-        if self.markdown.is_some() { self.draw_markdown(ctx); self.draw_file_drop(ctx); return; }
+        if self.markdown.is_some() { self.draw_markdown(ctx); self.draw_file_drop(ctx); self.draw_guide(ctx); return; }
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close
             && self.project.as_ref().is_some_and(Project::dirty) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -829,7 +987,7 @@ impl Desktop {
         }else{self.scenario_rich.filter_input(ctx)};
         if !composing {
             let shortcut = |key| ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, key));
-            if shortcut(Key::N) { self.open(true); }
+            if shortcut(Key::N) { self.new_blank(); }
             if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::O)) { self.register_selection(); }
             else if shortcut(Key::O) { self.open(false); }
             if shortcut(Key::S) { self.save(); }
@@ -845,7 +1003,6 @@ impl Desktop {
             if ctx.input_mut(|i| i.consume_key(shifted, Key::P)) { self.focus_mode=false;self.preview = !self.preview; }
             else if shortcut(Key::P) {self.begin_print();}
             if ctx.input_mut(|i| i.consume_key(shifted, Key::H)) { self.show_history(); }
-            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1)) { self.help = !self.help; }
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F6)) {
                 self.focus_mode=false;
                 self.pane = (self.pane + 1) % 3;
@@ -861,11 +1018,15 @@ impl Desktop {
 
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("repo").size(20.0).strong().color(theme::INK));
+                if ui.button(if self.menu_hidden {"☰ 메뉴"} else {"☰ 닫기"}).on_hover_text("F2").clicked() {self.menu_hidden=!self.menu_hidden;}
+                if ui.small_button("F1 사용법").clicked() {self.help=!self.help;}
+                if self.menu_hidden {return;}
                 ui.separator();
                 ui.menu_button("파일",|ui|{
-                    if ui.button("새 작품").clicked(){self.open(true);ui.close_menu();}
+                    if ui.button("새 작품").clicked(){self.new_blank();ui.close_menu();}
+                    if ui.button("새 작품 폴더 지정").clicked(){self.open(true);ui.close_menu();}
                     if ui.button("작품 열기").clicked(){self.open(false);ui.close_menu();}
+                    if ui.add_enabled(self.project.is_some(),egui::Button::new("현재 작품 폴더 보기")).clicked(){self.reveal_project_folder();ui.close_menu();}
                     if ui.button("MD 열기").clicked(){self.pick_markdown();ui.close_menu();}
                     ui.separator();
                     ui.add_enabled_ui(self.project.is_some(),|ui|{
@@ -970,20 +1131,21 @@ impl Desktop {
         }
         egui::CentralPanel::default().frame(theme::desk_frame(ctx)).show(ctx, |ui| {
             if let Some(p) = &mut self.project {
-                ui.horizontal_wrapped(|ui|{
+                if !self.menu_hidden { ui.horizontal_wrapped(|ui|{
                     ui.heading(&p.title);
                     if self.page_settings.controls(ui) {self.pending_selection=Some(self.selection);}
-                });
+                }); }
+                self.scenario_rich.hide_toolbar=self.menu_hidden;
                 let settings=self.page_settings;
-                let full = p.buffer.text.clone();
                 if !self.continuous {
                     if let Some(selection)=self.pending_selection.take(){self.scenario_rich.request_source_selection(selection);}
-                    if let Some(next)=self.scenario_rich.draw_scenario(ui,&full,settings){
+                    if let Some(next)=self.scenario_rich.draw_scenario(ui,&p.buffer.text,settings){
                         self.status=match p.edit(&next){Ok(())=>"SQLite 편집 기록 저장 · Ctrl/Cmd+S: TXT 저장".into(),Err(e)=>{self.scenario_rich.invalidate();format!("편집 기록 오류: {e}")}};
                     }
                     if let Some(selection)=self.scenario_rich.source_selection(ctx,&p.buffer.text){self.selection=selection;}
                     return;
                 }
+                let full = p.buffer.text.clone();
                 let pages = if self.continuous { vec![0..full.len()] } else { document::measured_pages_with(ui,&full,false,settings) };
                 let mut jump = self.pending_selection.take();
                 if let Some((start,_)) = jump {
@@ -1081,22 +1243,12 @@ impl Desktop {
                     ctx.request_repaint();
                 }
             } else {
-                ui.centered_and_justified(|ui| { ui.label("새 작품, 기존 작품 폴더 또는 MD 파일을 선택하세요."); });
+                ui.centered_and_justified(|ui| { if ui.button("새 원고 다시 열기").clicked() {self.new_blank();} });
             }
         });
         self.draw_print(ctx);
         self.draw_file_drop(ctx);
-        if self.help {
-            egui::Window::new("도움말").open(&mut self.help).show(ctx, |ui| {
-                ui.label("Ctrl/Cmd+N/O/S: 새 작품 / 열기 / 저장");
-                ui.label("Ctrl/Cmd+Z/U: 실행 취소 / 다시 실행");
-                ui.label("Ctrl/Cmd+T: 제목 변경");
-                ui.label("Ctrl/Cmd+Shift+O: 오브젝트 등록 · Ctrl/Cmd+G: 다음 등장");
-                ui.label("Ctrl/Cmd+Shift+P/H: 미리보기 / 이력");
-                ui.label("Ctrl/Cmd+P: 인쇄용 PDF 미리보기 및 저장");
-                ui.label("F6: 패널 전환 · Esc: 원고 포커스");
-            });
-        }
+        self.draw_guide(ctx);
         if let Some(items) = &self.history {
             let mut keep = true;
             let mut restore = None;
@@ -1300,7 +1452,9 @@ fn main() -> eframe::Result<()> {
     eframe::run_native("repo · 집필실", options, Box::new(|cc| {
         install_korean_font(&cc.egui_ctx);
         theme::install(&cc.egui_ctx);
-        Ok(Box::new(Desktop{focus_mode:true,..Default::default()}))
+        let mut desktop=Desktop{focus_mode:true,menu_hidden:true,..Default::default()};
+        desktop.new_blank();
+        Ok(Box::new(desktop))
     }))
 }
 
@@ -1336,6 +1490,60 @@ mod tests {
     fn journal_edits(desktop: &Desktop) -> i64 {
         let db = rusqlite::Connection::open(&desktop.project.as_ref().unwrap().layout.database).unwrap();
         db.query_row("SELECT COUNT(*) FROM repo_edit_journal", [], |row| row.get(0)).unwrap()
+    }
+
+    #[test]
+    fn blank_draft_is_clean_and_accepts_first_text_without_picker() {
+        let root=gui_test_root("blank-start");
+        let mut app=Desktop{focus_mode:true,menu_hidden:true,..Default::default()};
+        app.set_project(new_draft(&root).unwrap());
+        assert!(!app.project.as_ref().unwrap().dirty());
+        assert_eq!(app.project.as_ref().unwrap().buffer.text,"");
+        let ctx=egui::Context::default();
+        gui_frame(&ctx,&mut app,0.0,vec![]);
+        gui_frame(&ctx,&mut app,0.1,vec![]);
+        assert!(app.scenario_rich.owns_focus(&ctx));
+        gui_frame(&ctx,&mut app,0.2,vec![egui::Event::Text("첫 시나리오".into())]);
+        assert_eq!(app.project.as_ref().unwrap().buffer.text,"첫 시나리오");
+        app.save_confirmed();
+        assert_eq!(fs::read_to_string(&app.project.as_ref().unwrap().layout.main_txt).unwrap(),"첫 시나리오");
+        drop(app);fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn held_guide_requires_three_seconds_and_cancels_shortcuts() {
+        let mut g=HoldGuide::default();
+        assert_eq!(g.update(0.0,true,true,true),Some(3.0));
+        assert_eq!(g.update(2.0,true,true,true),Some(1.0));
+        assert_eq!(g.update(3.0,true,true,true),Some(0.0));
+        assert_eq!(g.update(3.1,false,true,true),None);
+        assert_eq!(g.update(4.0,true,true,true),Some(3.0));
+        assert_eq!(g.update(4.1,true,false,true),None);
+        assert_eq!(g.update(8.0,true,true,true),None);
+        assert_eq!(g.update(8.1,false,true,true),None);
+        assert_eq!(g.update(9.0,true,true,true),Some(3.0));
+        assert_eq!(g.update(10.0,true,true,false),None);
+    }
+
+    #[test]
+    fn persistent_object_ids_are_retained_without_repeated_writes() {
+        let root=gui_test_root("object-cache");
+        let mut p=Project::open(&root,true).unwrap();
+        p.edit("[[민준]]").unwrap();
+        let id=p.engine.lookup("민준").unwrap().to_owned();
+        let db=rusqlite::Connection::open(&p.layout.database).unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        // Reindexing an unchanged marker must not acquire another write lock.
+        p.index_objects().unwrap();
+        db.execute_batch("ROLLBACK").unwrap();
+        p.edit("[[준|민준]] 다른 문장").unwrap();
+        assert_eq!(p.engine.lookup("준"),Some(id.as_str()));
+        p.undo().unwrap();p.redo().unwrap();
+        assert_eq!(p.engine.lookup("민준"),Some(id.as_str()));
+        p.save().unwrap();drop(db);drop(p);
+        let p=Project::open(&root,false).unwrap();
+        assert_eq!(p.engine.lookup("준"),Some(id.as_str()));
+        drop(p);fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1678,3 +1886,4 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 }
+

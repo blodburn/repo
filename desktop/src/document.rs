@@ -504,13 +504,13 @@ impl Markdown {
         Ok(())
     }
     pub fn draw(&mut self, ui: &mut egui::Ui, settings:&mut PageSettings) {
-        ui.horizontal_wrapped(|ui|{
+        if !self.rich.hide_toolbar { ui.horizontal_wrapped(|ui|{
             ui.heading(self.path.file_name().unwrap_or_default().to_string_lossy());
             settings.controls(ui);
             if ui.button(if self.source {"서식 편집"}else{"MD 소스"}).clicked(){
                 self.finish();self.rich.invalidate();self.source=!self.source;
             }
-        });
+        }); }
         if self.source{
             let mut next=self.text.clone();
             egui::ScrollArea::both().show(ui,|ui|{
@@ -654,3 +654,4 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 }
+

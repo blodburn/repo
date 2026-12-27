@@ -1,7 +1,7 @@
 name: Rust desktop preview CI
 on:
   push:
-    branches: [feature/rust-desktop-restore]
+    branches: [main, feature/rust-desktop-restore]
     paths: ['desktop/**', 'core/**', 'rust/src/**', '.cargo/config.toml', '.github/workflows/rust-desktop-ci.yml']
   pull_request:
     paths: ['desktop/**', 'core/**', 'rust/src/**', '.cargo/config.toml', '.github/workflows/rust-desktop-ci.yml']
@@ -45,8 +45,8 @@ jobs:
             <key>CFBundleIdentifier</key><string>com.blodburn.repo.desktop.preview</string>
             <key>CFBundleName</key><string>repo</string>
             <key>CFBundlePackageType</key><string>APPL</string>
-            <key>CFBundleShortVersionString</key><string>0.4.2</string>
-            <key>CFBundleVersion</key><string>1</string>
+            <key>CFBundleShortVersionString</key><string>0.4.5</string>
+            <key>CFBundleVersion</key><string>45</string>
             <key>NSHighResolutionCapable</key><true/>
           </dict>
           </plist>
@@ -145,3 +145,66 @@ jobs:
             dist/gui-smoke/*-print.pdf
             dist/gui-smoke/*-print-1.png
           if-no-files-found: warn
+
+  publish-v045:
+    # Do not publish a pull request or a failed verification. Download only the
+    # artifacts of this run, which were built from the release's exact commit.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [verify, pdf-render, gui-smoke]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: v0.4.5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check whether this version needs a release
+        id: release
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/download-artifact@v4
+        if: steps.release.outputs.publish == 'true'
+        with:
+          name: repo-desktop-preview-windows-2022
+          path: dist/windows
+      - uses: actions/download-artifact@v4
+        if: steps.release.outputs.publish == 'true'
+        with:
+          name: repo-desktop-preview-macos-latest
+          path: dist/macos
+      - name: Verify archives and publish checked binaries
+        if: steps.release.outputs.publish == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd dist/windows && sha256sum -c repo-Rust-GUI-Windows-x64.exe.sha256)
+          (cd dist/macos && sha256sum -c repo-Rust-GUI-macOS.zip.sha256)
+          file dist/windows/repo-Rust-GUI-Windows-x64.exe
+          unzip -t dist/macos/repo-Rust-GUI-macOS.zip
+          cat > notes.md <<'EOF'
+          # REPO v0.4.5 — Direct writing
+          - Start in a blank scenario. A standard recoverable TXT/SQLite project is created in the platform application-data REPO/Drafts folder. Open the current project folder from the File menu.
+          - The file, formatting and information menus start hidden. F2 opens the menus; F1 opens the guide.
+          - Hold Command on macOS or Ctrl on Windows for three seconds. Release the key to hide the guide; shortcuts do not trigger it.
+          - Scenario grammar, object names, aliases and navigation are explained in the guide.
+          - Avoid repeated object database writes and reuse paragraph measurements. Actual device responsiveness and native Korean IME behavior still require manual testing.
+          - Windows x64 portable EXE and Apple Silicon macOS ZIP; ad-hoc signed, not notarized. Checksums are included.
+          EOF
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "REPO v0.4.5 — Rust Desktop GUI" --notes-file notes.md --draft \
+            dist/windows/repo-Rust-GUI-Windows-x64.exe \
+            dist/windows/repo-Rust-GUI-Windows-x64.exe.sha256 \
+            dist/macos/repo-Rust-GUI-macOS.zip \
+            dist/macos/repo-Rust-GUI-macOS.zip.sha256
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets,isDraft > draft.json
+          jq -e '.isDraft == true and (.assets | length) == 4 and all(.assets[]; .size > 0)' draft.json
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url,tagName,isDraft,assets
+

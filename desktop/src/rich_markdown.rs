@@ -2,14 +2,14 @@
 //! Unchanged source is kept byte-for-byte. Only edited spans are encoded.
 use crate::document::{self,Block,Kind,PageSettings};
 use eframe::egui::{self,Color32,FontId,FontFamily,TextEdit};
-use std::{ops::Range,sync::Arc};
+use std::{cell::RefCell,collections::HashMap,ops::Range,sync::Arc};
 use unicode_segmentation::UnicodeSegmentation;
 use egui::{Key,Event,Modifiers};
 use repo_core::syntax::{parse_line,extract_explicit_objects,ElementKind};
 
-#[derive(Clone,Debug,PartialEq,Eq)]
+#[derive(Clone,Debug,PartialEq,Eq,Hash)]
 enum Mark{Plain,Bold,Italic,Strike,Code,Link(String),Verbatim,Object(String,String)}
-#[derive(Clone,Debug)]
+#[derive(Clone,Debug,PartialEq,Eq,Hash)]
 struct Run{visible:String,raw:String,mark:Mark}
 fn escape(s:&str)->String{
     let mut out=String::new();
@@ -371,11 +371,21 @@ struct NavField{
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 struct Focus{slot:Slot,offset:usize}
+// Cache paragraph measurement, not widget state. The key includes every
+// geometry input, and remains valid when unrelated paragraphs are edited.
+#[derive(PartialEq,Eq,Hash)]
+struct SplitKey {
+    runs: Vec<Run>, family: String, size: u32, width: u32, capacity: u32,
+    pixels_per_point: u32, header: bool, has_bold: bool,
+}
+type SplitCache = RefCell<HashMap<SplitKey,Vec<(Range<usize>,f32)>>>;
+
 #[derive(Default)]
 pub struct State{
     active:Option<Field>,font:usize,face:Option<String>,size:Option<f32>,session:u64,
     fields:Vec<NavField>,next_fields:Vec<NavField>,focus:Option<Focus>,goal_x:Option<f32>,
     pub overwrite:bool,ime:crate::ManuscriptIme,
+    pub hide_toolbar:bool, split_cache:SplitCache,
     scenario:bool,source_jump:Option<(usize,usize)>,scroll_target:Option<egui::Id>,
     selection_anchor:Option<Focus>,selection_head:Option<Focus>,edit_notice:Option<String>,
     table_widths:TableWidths, table_target:Option<(usize,usize)>,
@@ -536,7 +546,7 @@ impl State{
             }job.append(&r.visible,0.0,fmt);
         }job
     }
-    pub fn invalidate(&mut self){self.active=None;self.fields.clear();self.next_fields.clear();self.focus=None;self.goal_x=None;self.source_jump=None;self.scroll_target=None;self.selection_anchor=None;self.selection_head=None;self.table_target=None;self.table_widths.clear();self.mouse_anchor=None;self.mouse_crossed=false;self.ime=Default::default();self.session=self.session.wrapping_add(1);}
+    pub fn invalidate(&mut self){self.split_cache.get_mut().clear();self.active=None;self.fields.clear();self.next_fields.clear();self.focus=None;self.goal_x=None;self.source_jump=None;self.scroll_target=None;self.selection_anchor=None;self.selection_head=None;self.table_target=None;self.table_widths.clear();self.mouse_anchor=None;self.mouse_crossed=false;self.ime=Default::default();self.session=self.session.wrapping_add(1);}
     pub fn filter_input(&mut self,ctx:&egui::Context)->bool{
         let owns=ctx.input(|i|i.focused)&&(self.selection_head.is_some()||ctx.memory(|m|self.fields.iter().any(|f|m.has_focus(f.id))));
         ctx.input_mut(|i|self.ime.filter(&mut i.events,owns))
@@ -655,6 +665,12 @@ impl State{
             Some((span,new))
         }else{None}
     }
+    fn prepare_font(&mut self,ui:&egui::Ui){
+        let available=ui.fonts(|f|f.families());
+        let default_face=if self.scenario{"repo-screenplay"}else{"repo-writing"};
+        if self.font==0&&self.face.is_none()&&available.contains(&FontFamily::Name(default_face.into())){self.face=Some(default_face.into());}
+        if self.face.as_ref().is_some_and(|n|!available.contains(&FontFamily::Name(n.clone().into()))){self.face=None;}
+    }
     fn toolbar(&mut self,ui:&mut egui::Ui,text:&str)->Option<(Range<usize>,String)>{
         let mut op=None;
         let mut block_op=None;
@@ -663,8 +679,6 @@ impl State{
         let blocks=document::blocks(text);let tables=table_rows(text,&blocks);
         let table_target=self.table_target.and_then(|(i,j)|tables.get(i)?.as_ref().filter(|r|!r.skip&&j<r.cells.len()).map(|r|(i,j,r.group,r.cells.len(),r.header)));
         let available=ui.fonts(|f|f.families());
-        let default_face=if self.scenario{"repo-screenplay"}else{"repo-writing"};
-        if self.font==0&&self.face.is_none()&&available.contains(&FontFamily::Name(default_face.into())){self.face=Some(default_face.into());}
         let faces=available.into_iter().filter_map(|f|match f{FontFamily::Name(n) if n.starts_with("repo-face:")=>Some(n.to_string()),_=>None}).collect::<Vec<_>>();
         if self.face.as_ref().is_some_and(|n|n!="repo-writing"&&n!="repo-screenplay"&&!faces.contains(n)){self.face=None;}
         ui.horizontal_wrapped(|ui|{
@@ -746,6 +760,21 @@ impl State{
         }None
     }
     fn split(&self,ui:&egui::Ui,runs:&[Run],font:&FontId,header:bool,width:f32,capacity:f32)->Vec<(Range<usize>,f32)>{
+        // Bound memory even when the document contains very large paragraphs.
+        if runs.iter().map(|r|r.raw.len()+r.visible.len()).sum::<usize>()>8192 {
+            return self.split_uncached(ui,runs,font,header,width,capacity);
+        }
+        let key=SplitKey{runs:runs.to_vec(),family:format!("{:?}",font.family),size:font.size.to_bits(),
+            width:width.to_bits(),capacity:capacity.to_bits(),pixels_per_point:ui.ctx().pixels_per_point().to_bits(),
+            header,has_bold:ui.fonts(|f|f.families().contains(&FontFamily::Name("repo-bold".into())))};
+        if let Some(hit)=self.split_cache.borrow().get(&key){return hit.clone();}
+        let result=self.split_uncached(ui,runs,font,header,width,capacity);
+        let mut cache=self.split_cache.borrow_mut();
+        if cache.len()>=4096{cache.clear();}
+        cache.insert(key,result.clone());
+        result
+    }
+    fn split_uncached(&self,ui:&egui::Ui,runs:&[Run],font:&FontId,header:bool,width:f32,capacity:f32)->Vec<(Range<usize>,f32)>{
         use unicode_segmentation::UnicodeSegmentation;
         let text=visible(runs);
         let mut ends=vec![0];let mut chars=0;
@@ -1105,7 +1134,8 @@ impl State{
         self.next_fields.clear();
         if let Some(message)=self.edit_notice.clone(){ui.horizontal(|ui|{ui.label(message);if ui.button("확인").clicked(){self.edit_notice=None;}});}
 
-        if let Some((range,value))=self.toolbar(ui,text){let mut next=text.to_owned();next.replace_range(range,&value);self.active=None;self.fields.clear();self.clear_selection();ui.ctx().request_repaint();return Some(next);}
+        self.prepare_font(ui);
+        if let Some((range,value))=if self.hide_toolbar {None} else {self.toolbar(ui,text)} {let mut next=text.to_owned();next.replace_range(range,&value);self.active=None;self.fields.clear();self.clear_selection();ui.ctx().request_repaint();return Some(next);}
         let mut blocks=if self.scenario{
             let mut at=0;
             let mut rows:Vec<Block>=text.split_inclusive('\n').map(|s|{let range=at..at+s.len();at+=s.len();Block{range,kind:if s.trim().is_empty(){Kind::Blank}else{Kind::Paragraph}}}).collect();
@@ -1239,7 +1269,7 @@ impl State{
             ui.ctx().request_repaint();
             return Some(next);
         }
-        if ui.button("문단 추가").clicked(){
+        if !self.hide_toolbar && ui.button("문단 추가").clicked(){
             let mut next=text.to_owned();if !next.ends_with('\n')&&!next.is_empty(){next.push('\n');}next.push('\n');return Some(next);
         }
         None
@@ -1491,3 +1521,4 @@ mod tests{
         assert_eq!(row.cells[1].align,egui::Align::Max);assert!(t[5].is_none());
     }
 }
+
